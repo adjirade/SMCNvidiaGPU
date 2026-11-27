@@ -11,7 +11,7 @@ APP="$HERE/build/SMCNvidiaGPUStatus.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 swiftc -O -target x86_64-apple-macos12.0 -o "$APP/Contents/MacOS/SMCNvidiaGPUStatus" \
-    "$HERE/main.swift" "$HERE/SMCNvidiaGPUStatus.swift" "$HERE/SMCFans.swift" "$HERE/LoginItem.swift" "$HERE/InstanceLock.swift" "$HERE/GPUInfo.swift" "$HERE/Machine.swift" "$HERE/GPUProcess.swift" -framework Cocoa -framework IOKit
+    "$HERE/main.swift" "$HERE/SMCNvidiaGPUStatus.swift" "$HERE/SMCFans.swift" "$HERE/LoginItem.swift" "$HERE/InstanceLock.swift" "$HERE/GPUInfo.swift" "$HERE/Machine.swift" "$HERE/GPUProcess.swift" "$HERE/CPUStatus.swift" -framework Cocoa -framework IOKit
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
 if [ -d "$HERE/Resources" ]; then mkdir -p "$APP/Contents/Resources" && cp -R "$HERE/Resources/." "$APP/Contents/Resources/"; fi
 chmod 755 "$APP/Contents/MacOS/SMCNvidiaGPUStatus"

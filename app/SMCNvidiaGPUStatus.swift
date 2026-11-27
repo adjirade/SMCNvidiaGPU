@@ -69,6 +69,7 @@ private struct Snapshot {
     var fanRPM = 0, fanCount = 0, fanMax = 3500
     var fans: [Int] = []
     var systemFans: [SMCFan] = []      // fallback for laptop GPUs that expose no fan of their own
+    var fanBoost = -1                  // EC Cooler Boost bit, -1 when the EC kext is not there
     var gpcMHz = 0, dramMHz = 0, nvdMHz = 0
     var util = 0, fb = 0, enc = 0, dec = 0
     var jpg = 0, ofa = 0
@@ -132,11 +133,17 @@ private func readSnapshot() -> Snapshot {
     let allowSystemFans = (form == .laptop) || (form == .unknown && laptop)
     if forceSystemFans || (s.fanCount == 0 && !cardHasOwnFans && allowSystemFans) {
         s.systemFans = SMCReader.shared.systemFans()
-        if forceSystemFans { s.fans = [] }
+        /* The slot filler above always leaves at least one native entry (kern.nvgpufan0 = 0), which used to
+         * keep the menu on the "Stopped (Zero RPM)" branch and hide the system fans we just read. When the
+         * card reported no fan of its own those placeholder slots are not readings, so drop them. */
+        s.fans = []
     }
     if s.fans.isEmpty, let first = s.systemFans.first, s.fanRPM == 0 {
         s.fanRPM = first.rpm
     }
+    /* MSI Cooler Boost lives in the EC, not on the card, so it only shows up when the EC
+     * fallback is active and the MSI fan kext publishes the flag. */
+    if !s.systemFans.isEmpty { s.fanBoost = sysctlInt("kern.msifanboost") ?? -1 }
     s.gpcMHz = sysctlInt("kern.nvggpcclk") ?? 0
     s.dramMHz = sysctlInt("kern.nvgdramclk") ?? 0
     s.nvdMHz = sysctlInt("kern.nvgnvdclk") ?? 0
@@ -467,6 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private var last = Snapshot()
+    private var cpu = CPUStatus()      /* IntelHybridCores readout, refreshed when a menu is built */
     private var barRotors: [Int: FanRotor] = [:]   /* menu bar rotors, one per fan */
     private var barTextWidth: CGFloat = 0          /* frozen so numbers changing never resize the item */
     private var barTimer: Timer?
@@ -502,7 +510,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             FanSettings.useTrueSpeed = UserDefaults.standard.bool(forKey: trueFanSpeedKey)
         }
         statusItem.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-        refresh()      /* updateTitle() draws icon, both text lines and the chart into one template image */
+        /* Switching between Dark and Light while running: redraw at once instead of waiting for the next
+         * 2 s refresh. The ink itself is chosen per redraw in barInk(). */
+        DistributedNotificationCenter.default.addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.refresh()
+        }
+        refresh()      /* updateTitle() draws icon, both text lines and the chart into one image */
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(timer!, forMode: .common)
         /* Rotor animation rate; `defaults write … barFPS 0` disables it (used to measure the CPU cost). */
@@ -524,10 +539,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateTitle()
         if menuOpen {
             syncOpenMenuValues()        /* keep the open menu's numbers live without rebuilding it */
-            return
         }
-        dataMenu = buildDataMenu()
-        optionsMenu = buildOptionsMenu()
+        /* The closed menus are deliberately not rebuilt here: handleClick() builds the one that is about to
+         * open, so a build on this 2 s tick only repeated work on the main thread (it also spawned
+         * launchctl for the login-item tick every time). */
     }
 
     /// Rebuild the data menu off-screen and copy the fresh values into the menu that is currently open.
@@ -614,30 +629,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return UserDefaults.standard.bool(forKey: key)
     }
 
+    /// Ink for the menu bar: white on a dark bar, black on a light one, nothing else. AppKit's own tinting
+    /// is not usable here — this machine's status button reports NSAppearanceNameVibrantLight even in Dark
+    /// Mode (macOS 26), so a template image is inked black on a dark bar and the readings disappear. The
+    /// colour is drawn into the image itself instead. Temperature colours stay in the menu rows only, so the
+    /// bar keeps one calm colour.
+    private func barInk() -> NSColor {
+        let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        return dark ? .white : .black
+    }
+
     private func updateTitle() {
         guard let button = statusItem.button else { return }
         if !last.loaded {
-            button.title = " " + L("未加载", "未載入", "not loaded")
             button.image = nil
-            button.contentTintColor = nil
+            button.attributedTitle = NSAttributedString(
+                string: " " + L("未加载", "未載入", "not loaded"),
+                attributes: [.font: button.font ?? NSFont.systemFont(ofSize: 10.5),
+                             .foregroundColor: barInk()])
             return
         }
 
-        /* Everything — icon, both text lines and the chart — is drawn into one template image so AppKit
-         * tints it exactly like a system status item (the wallpaper decides the ink, not us). */
+        /* Everything — icon, both text lines and the chart — is drawn into one image, already in the bar's
+         * own ink (see barInk()), so the readings stay readable on a light or a dark menu bar. */
         let image = menuBarImage()
         button.title = ""
+        button.attributedTitle = NSAttributedString(string: "")
         button.image = image
         button.imagePosition = .imageOnly
         statusItem.length = image.size.width
-
-        if last.temp >= 75 {
-            button.contentTintColor = .systemRed
-        } else if last.temp >= 60 {
-            button.contentTintColor = .systemOrange
-        } else {
-            button.contentTintColor = nil
-        }
     }
 
     /// N spinning rotors (one per detected fan) plus two compact text lines. Drawn into a template image so
@@ -704,8 +724,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let textWidth = barTextWidth
 
-        /* One rotor per detected fan (capped at four so the item cannot grow unbounded). */
-        let fanSpeeds = last.fans
+        /* One rotor per detected fan (capped at four so the item cannot grow unbounded). A laptop card with
+         * no fan of its own shows the system fans here instead, so the menu bar matches the menu. */
+        let fanSpeeds = last.fans.isEmpty ? last.systemFans.map { $0.rpm } : last.fans
         let shownFans = on(showFanKey, default: defaultFor(showFanKey)) ? min(fanSpeeds.count, 4) : 0
         for i in 0..<shownFans {
             let rotor = barRotors[i] ?? FanRotor()
@@ -721,8 +742,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let height: CGFloat = 22
 
         let rotorAngles: [CGFloat] = (0..<shownFans).map { barRotors[$0]?.angle ?? 0 }
+        let ink = barInk()
         let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
-            NSColor.black.setFill()
+            ink.setFill()
             var x: CGFloat = 1
             for i in 0..<shownFans {
                 let angle = i < rotorAngles.count ? rotorAngles[i] : 0
@@ -741,7 +763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         x = 1 + fansWidth + lastColumnX
                     }
                     (slot.text as NSString).draw(at: NSPoint(x: x, y: baselineY),
-                                                 withAttributes: [.font: slot.font])
+                                                 withAttributes: [.font: slot.font, .foregroundColor: ink])
                     cursor += slot.width + slotGap
                 }
             }
@@ -763,7 +785,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return true
         }
-        image.isTemplate = true
+        /* Not a template: the ink is already drawn, so AppKit must not re-tint it. */
+        image.isTemplate = false
         return image
     }
 
@@ -996,6 +1019,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func buildDataMenu() -> NSMenu {
+        cpu = CPUStatus.read()
         let menu = NSMenu()
         menu.autoenablesItems = false
         if !suppressLiveRegistration { liveViews.removeAll() }
@@ -1003,6 +1027,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !last.loaded {
             menu.addItem(sectionHeader(L("状态", "狀態", "Status")))
             menu.addItem(row("SMCNvidiaGPU.kext", L("未加载", "未載入", "not loaded"), color: .systemRed, symbol: "exclamationmark.triangle"))
+            addCPUSection(menu)
             menu.addItem(.separator())
             menu.addItem(row(L("右键", "右鍵", "Right click"), L("更多选项", "更多選項", "More options"), color: .tertiaryLabelColor, symbol: "cursorarrow.click.2"))
             return menu
@@ -1049,6 +1074,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(sectionHeader(L("风扇（系统）", "風扇（系統）", "Fans (system)")))
             for (i, fan) in last.systemFans.enumerated() {
                 menu.addItem(fanRow(index: i, rpm: fan.rpm, label: fan.name, showPercent: false))
+            }
+            if last.fanBoost >= 0 {
+                menu.addItem(row(L("风扇加速", "風扇加速", "Cooler Boost"),
+                                 last.fanBoost == 1 ? L("开启", "開啟", "on") : L("关闭", "關閉", "off"),
+                                 color: last.fanBoost == 1 ? .systemOrange : .secondaryLabelColor,
+                                 symbol: "wind"))
             }
         } else {
             menu.addItem(sectionHeader(L("风扇", "風扇", "Fan")))
@@ -1102,6 +1133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              effect: throttling ? .blink(hz: 1.0) : .none))
         }
 
+        addCPUSection(menu)
+
         if last.vbios != nil || last.eccCorr > 0 || last.eccUncorr > 0 || last.bar1Total > 0 {
             menu.addItem(.separator())
             menu.addItem(sectionHeader(L("其它", "其它", "Other")))
@@ -1117,8 +1150,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return menu
     }
 
+    /// CPU section: package temperature, peak clock per core type and the IntelHybridCores profile. Every
+    /// field is optional, because a plugin older than 0.7.0 publishes no telemetry; the section then says
+    /// what is missing instead of showing zeros.
+    private func addCPUSection(_ menu: NSMenu) {
+        if menu.items.last?.isSeparatorItem != true { menu.addItem(.separator()) }
+        menu.addItem(sectionHeader(L("CPU", "CPU", "CPU")))
+
+        let brand = cpu.brand
+            .replacingOccurrences(of: " CPU", with: "")
+            .replacingOccurrences(of: "(R)", with: "")
+            .replacingOccurrences(of: "(TM)", with: "")
+            .replacingOccurrences(of: "13th Gen Intel Core ", with: "")
+            .replacingOccurrences(of: "  ", with: " ")
+        let scheduler = cpu.mode.map { L("模式 \($0)", "模式 \($0)", "mode \($0)") } ?? L("未加载", "未載入", "not loaded")
+        menu.addItem(row(brand.isEmpty ? "CPU" : brand, scheduler,
+                         color: cpu.pluginLoaded ? .secondaryLabelColor : .systemRed, symbol: "cpu"))
+
+        if let t = cpu.temp, t >= 0 {   // -1 = the kext could not read the sensor on this boot
+            menu.addItem(row(L("封装温度", "封裝溫度", "Package temperature"), "\(TempUnit.value(t)) \(TempUnit.mark)",
+                             color: tempColor(t), symbol: "thermometer.medium", iconTint: tempColor(t),
+                             effect: t >= 90 ? .pulse(amp: 0.18, hz: 1.2) : .none))
+        }
+        if let p = cpu.pMHz, p > 0 {   // 0 means the first sample has no APERF/MPERF delta yet
+            menu.addItem(row(L("性能核峰值", "效能核峰值", "P-core peak"), "\(p) MHz", color: .labelColor,
+                             symbol: "bolt.fill", iconTint: .systemOrange))
+        }
+        if let e = cpu.eMHz, e > 0 {
+            menu.addItem(row(L("能效核峰值", "效率核峰值", "E-core peak"), "\(e) MHz", color: .labelColor,
+                             symbol: "bolt", iconTint: .systemTeal))
+        }
+        if let profile = cpu.profile {
+            let name: String
+            let color: NSColor
+            switch profile {
+            case 1: name = L("加速", "加速", "boost"); color = .systemOrange
+            case 2: name = L("保护", "保護", "safeguard"); color = .systemRed
+            default: name = L("普通", "普通", "normal"); color = .secondaryLabelColor
+            }
+            menu.addItem(row(L("功耗配置", "功耗設定", "Power profile"),
+                             cpu.plText.isEmpty ? name : "\(name) · \(cpu.plText)",
+                             color: color, symbol: "speedometer"))
+        }
+        if cpu.ac >= 0 {
+            menu.addItem(row(L("电源", "電源", "Power source"),
+                             cpu.ac > 0 ? L("交流电", "交流電", "mains") : L("电池", "電池", "battery"),
+                             symbol: "powerplug"))
+        }
+        if cpu.thermal {
+            menu.addItem(row(L("温度保护", "溫度保護", "Thermal safeguard"), L("开启", "開啟", "on"),
+                             symbol: "shield.lefthalf.filled"))
+        }
+        if !cpu.pMask.isEmpty {
+            menu.addItem(row(L("核心掩码", "核心遮罩", "Core masks"), "P \(cpu.pMask) · E \(cpu.eMask)",
+                             color: .tertiaryLabelColor, symbol: "square.grid.3x3"))
+        }
+        if !cpu.hwpRep.isEmpty {
+            menu.addItem(row("HWP / EPP", cpu.hwpRep, color: .tertiaryLabelColor, symbol: "waveform.path.ecg"))
+        }
+        if cpu.writable {
+            menu.addItem(row(L("切换配置", "切換設定", "Switch profile"),
+                             L("右键菜单 → CPU 功耗配置", "右鍵選單 → CPU 功耗設定", "right-click menu → CPU power profile"),
+                             color: .tertiaryLabelColor, symbol: "cursorarrow.click.2"))
+        }
+        if !cpu.telemetry && cpu.pluginLoaded {
+            menu.addItem(row(L("遥测", "遙測", "Telemetry"),
+                             L("重启到 0.7.0 后可用", "重啟到 0.7.0 後可用", "available after rebooting to 0.7.0"),
+                             color: .tertiaryLabelColor, symbol: "info.circle"))
+        }
+        if !cpu.pluginLoaded {
+            menu.addItem(row("IntelHybridCores", L("未加载", "未載入", "not loaded"),
+                             color: .systemRed, symbol: "exclamationmark.triangle"))
+        }
+    }
+
     /// Right-click menu: everything that changes state or leaves the app.
     private func buildOptionsMenu() -> NSMenu {
+        cpu = CPUStatus.read()
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -1167,6 +1275,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         titleItem.submenu = titleMenu
         menu.addItem(titleItem)
 
+        /* IntelHybridCores profile switch: one sysctl write, no reboot. Disabled when the plugin does not
+         * publish debug.hc_profile (older builds), so the entry never lies about what it can do. */
+        let cpuMenu = NSMenu()
+        for i in 0..<CPUStatus.profileNames.count {
+            let item = NSMenuItem(title: cpuProfileTitle(i), action: #selector(setCPUProfile(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            item.state = cpu.profile == i ? .on : .off
+            cpuMenu.addItem(item)
+        }
+        let cpuItem = NSMenuItem(title: L("CPU 功耗配置", "CPU 功耗設定", "CPU power profile"), action: nil, keyEquivalent: "")
+        cpuItem.image = NSImage(systemSymbolName: "speedometer", accessibilityDescription: nil)
+        cpuItem.submenu = cpuMenu
+        cpuItem.isEnabled = cpu.writable
+        menu.addItem(cpuItem)
+
         if last.loaded {
             menu.addItem(.separator())
             menu.addItem(sectionHeader(L("状态", "狀態", "Status")))
@@ -1213,6 +1337,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quit() { NSApplication.shared.terminate(nil) }
     @objc private func refreshNow() { refresh() }
+
+    private func cpuProfileTitle(_ index: Int) -> String {
+        switch index {
+        case 1:  return L("加速（Boost）", "加速（Boost）", "Boost")
+        case 2:  return L("保护（Safeguard）", "保護（Safeguard）", "Safeguard")
+        default: return L("普通（Normal）", "普通（Normal）", "Normal")
+        }
+    }
+
+    /// One sysctl write; the kext validates the index and refuses anything else, so the worst case here is
+    /// a beep and an unchanged profile.
+    @objc private func setCPUProfile(_ sender: NSMenuItem) {
+        guard CPUStatus.setProfile(sender.tag) else { NSSound.beep(); return }
+        cpu = CPUStatus.read()
+        refresh()
+    }
 
     @objc private func setLanguage(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String else { return }

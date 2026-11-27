@@ -15,6 +15,21 @@ if CommandLine.arguments.contains("--disable-login-item") {
     exit(0)
 }
 
+// Prints the CPU readout the menu would show, so the sysctl parsing can be tested headlessly.
+if CommandLine.arguments.contains("--cpu-dump") {
+    print(CPUStatus.read().dump())
+    exit(0)
+}
+
+// Same, but with a debug.hc_telemetry line supplied on the command line, so the format the kext writes
+// can be checked without booting that kext.
+if let i = CommandLine.arguments.firstIndex(of: "--cpu-parse"), i + 1 < CommandLine.arguments.count {
+    var s = CPUStatus.read()
+    CPUStatus.apply(telemetry: CommandLine.arguments[i + 1], to: &s)
+    print(s.dump())
+    exit(0)
+}
+
 guard InstanceLock.claim() else {
     exit(0)             // another copy is already in the menu bar
 }
