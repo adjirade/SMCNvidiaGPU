@@ -206,10 +206,6 @@ Three of driver 2.9's experimental features change what this tool shows, and tha
 - `nvrmtgp=1` (laptop power budget) adjusts the power limit with the power source: the limit row then reads `effective <- requested` and a Power budget row says whether it follows the mains or the battery.
 - On AMD desktops the SMC plugin for motherboard fans owns those fans. The GPU fans stay on this kext's keys, and when the driver publishes its own fan keys this kext steps aside, so nothing is listed twice.
 
-## Screenshot
-
-![Desktop screenshot](assets/screenshots/desktop.png)
-
 ## Release assets
 
 - `SMCNvidiaGPU.kext.zip`: pre-built kext for OpenCore.
