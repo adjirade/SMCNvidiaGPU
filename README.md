@@ -214,6 +214,10 @@ Three of driver 2.9's experimental features change what this tool shows, and tha
 - `app-install.sh`: installs menu bar app to ~/Applications.
 - `build.sh`: build script (needs VirtualSMC and Lilu sources).
 
+## Screenshots
+
+![Menu bar](assets/screenshots/menubar.png)
+
 ## License
 
 MIT, see [LICENSE](LICENSE). RUSD structures and the PCIe bit fields come from NVIDIA open-gpu-kernel-modules (MIT).
