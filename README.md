@@ -210,6 +210,14 @@ Three of driver 2.9's experimental features change what this tool shows, and tha
 
 ![Desktop screenshot](assets/screenshots/desktop.png)
 
+## Release assets
+
+- `SMCNvidiaGPU.kext.zip`: pre-built kext for OpenCore.
+- `SMCNvidiaGPUStatus.app.zip`: menu bar app.
+- `install.sh`: installs kext to ESP and edits config.plist.
+- `app-install.sh`: installs menu bar app to ~/Applications.
+- `build.sh`: build script (needs VirtualSMC and Lilu sources).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). RUSD structures and the PCIe bit fields come from NVIDIA open-gpu-kernel-modules (MIT).
