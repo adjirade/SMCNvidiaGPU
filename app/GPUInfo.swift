@@ -50,6 +50,46 @@ struct GPUInfo {
     }
 }
 
+/// The BAR1 window the NVRM driver placed, read from its "nvrm-bars" property.
+///
+/// kern.nvgpubar1total/free only fill when the card's RUSD section describes BAR1; on Ada laptop cards it does
+/// not, so the dashboard showed no BAR1 row at all and the 8 GiB ReBAR window was invisible.
+enum NVRMBars {
+    /// "bar0@0x10:0x74000000+0x1000000 bar1@0x14:0x7c00000000+0x200000000 …" → size of bar1, in MB.
+    static func bar1MB(from bars: String) -> Int? {
+        for part in bars.split(separator: " ") where part.hasPrefix("bar1@") {
+            guard let plus = part.lastIndex(of: "+") else { continue }
+            var size = String(part[part.index(after: plus)...])
+            if size.hasPrefix("0x") { size.removeFirst(2) }
+            if let bytes = UInt64(size, radix: 16), bytes > 0 { return Int(bytes >> 20) }
+        }
+        return nil
+    }
+
+    /// "nvrm-gpu-profile" (on the card's PCI nub) carries bar1-mb; the older "nvrm-bars" string on the NVRM
+    /// node is the fallback. Both are read because neither exists on every driver version.
+    static func bar1MB() -> Int? {
+        for className in ["IOPCIDevice", "NVRM"] {
+            var iterator: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iterator) == KERN_SUCCESS
+            else { continue }
+            var service = IOIteratorNext(iterator)
+            while service != 0 {
+                let profile = IORegistryEntryCreateCFProperty(service, "nvrm-gpu-profile" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? [String: Any]
+                let bars = IORegistryEntryCreateCFProperty(service, "nvrm-bars" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? String
+                IOObjectRelease(service)
+                if let mb = (profile?["bar1-mb"] as? NSNumber)?.intValue, mb > 0 { IOObjectRelease(iterator); return mb }
+                if let bars, let mb = bar1MB(from: bars) { IOObjectRelease(iterator); return mb }
+                service = IOIteratorNext(iterator)
+            }
+            IOObjectRelease(iterator)
+        }
+        return nil
+    }
+}
+
 enum GPUIdentity {
     private static var cached: GPUInfo?
 

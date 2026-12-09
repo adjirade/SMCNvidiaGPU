@@ -10,10 +10,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 APP="$HERE/build/SMCNvidiaGPUStatus.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-swiftc -O -target x86_64-apple-macos12.0 -o "$APP/Contents/MacOS/SMCNvidiaGPUStatus" \
-    "$HERE/main.swift" "$HERE/SMCNvidiaGPUStatus.swift" "$HERE/SMCFans.swift" "$HERE/LoginItem.swift" "$HERE/InstanceLock.swift" "$HERE/GPUInfo.swift" "$HERE/Machine.swift" "$HERE/GPUProcess.swift" "$HERE/CPUStatus.swift" -framework Cocoa -framework IOKit
+swiftc -O -target x86_64-apple-macos13.0 -o "$APP/Contents/MacOS/SMCNvidiaGPUStatus" \
+    "$HERE/main.swift" "$HERE/SMCNvidiaGPUStatus.swift" "$HERE/SMCFans.swift" "$HERE/LoginItem.swift" "$HERE/InstanceLock.swift" "$HERE/GPUInfo.swift" "$HERE/Machine.swift" "$HERE/GPUProcess.swift" "$HERE/CPUStatus.swift" \
+    "$HERE/SystemStats.swift" "$HERE/Cleaner.swift" "$HERE/ToolWindow.swift" "$HERE/CleanMenu.swift" \
+    "$HERE/MysticLight.swift" "$HERE/Dashboard.swift" "$HERE/PanelController.swift" "$HERE/DesktopWidget.swift" "$HERE/NTFS.swift" \
+    -framework Cocoa -framework IOKit -framework SwiftUI
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
 if [ -d "$HERE/Resources" ]; then mkdir -p "$APP/Contents/Resources" && cp -R "$HERE/Resources/." "$APP/Contents/Resources/"; fi
 chmod 755 "$APP/Contents/MacOS/SMCNvidiaGPUStatus"
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 echo "built: $APP"
+# The build output must not appear in Launchpad next to the installed copy: drop its LaunchServices record.
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+    -u "$APP" >/dev/null 2>&1 || true

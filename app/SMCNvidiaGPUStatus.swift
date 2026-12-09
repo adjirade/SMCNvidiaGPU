@@ -63,7 +63,7 @@ private func sysctlString(_ name: String) -> String? {
     return s.isEmpty ? nil : s
 }
 
-private struct Snapshot {
+struct Snapshot {
     var loaded = false
     var temp = 0, vramTemp = 0, powerMW = 0, instMW = 0, tgpMW = 0, limitMW = 0
     var fanRPM = 0, fanCount = 0, fanMax = 3500
@@ -88,7 +88,7 @@ private struct Snapshot {
     var live = 0, poll = 0, layout = 0
 }
 
-private func readSnapshot() -> Snapshot {
+func readSnapshot() -> Snapshot {
     var s = Snapshot()
     guard let temp = sysctlInt("kern.nvgputemp") else { return s }
     s.loaded = true
@@ -177,6 +177,9 @@ private func readSnapshot() -> Snapshot {
     s.eccUncorr = sysctlInt("kern.nvgpueccuncorr") ?? 0
     s.bar1Total = sysctlInt("kern.nvgpubar1total") ?? 0
     s.bar1Free = sysctlInt("kern.nvgpubar1free") ?? 0
+    /* The RUSD BAR1 section reads zero on cards that do not describe it (this Ada laptop does not). NVRM always
+     * publishes where it placed BAR1, so take the window size from there and show the real ReBAR size. */
+    if s.bar1Total == 0 { s.bar1Total = NVRMBars.bar1MB() ?? 0 }
     s.vbios = sysctlString("kern.nvgpuvbios")
     s.state = sysctlString("kern.nvgpustate") ?? ""
     s.live = sysctlInt("kern.nvgpulive") ?? 0
@@ -185,7 +188,7 @@ private func readSnapshot() -> Snapshot {
     return s
 }
 
-private func watts(_ mw: Int) -> String { String(format: "%.1f W", Double(mw) / 1000.0) }
+func watts(_ mw: Int) -> String { String(format: "%.1f W", Double(mw) / 1000.0) }
 
 private func throttleNames() -> [String] { [L("空载", "閒置", "idle"), L("应用限频", "應用限頻", "app clock limit"), L("软件功耗墙", "軟體功耗牆", "SW power cap"), L("硬件降频", "硬體降頻", "HW slowdown"), L("同步加速", "同步加速", "sync boost"),
                              L("软件温度墙", "軟體溫度牆", "SW thermal"), L("硬件温度墙", "硬體溫度牆", "HW thermal"), L("电源刹车", "電源剎車", "power brake"), L("显示时钟", "顯示時鐘", "display clock"), L("板级限制", "板級限制", "board limit"), L("可靠性", "可靠性", "reliability")] }
@@ -195,7 +198,7 @@ private func throttleNames() -> [String] { [L("空载", "閒置", "idle"), L("�
 /// bits mean the card is actually being limited right now.
 private let throttleRealBits = (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 9)
 
-private func throttleText(_ mask: Int) -> String {
+func throttleText(_ mask: Int) -> String {
     if mask < 0 { return "—" }
     if mask == 0 { return L("无（满频）", "無（滿頻）", "none (full clocks)") }
     var parts: [String] = []
@@ -207,8 +210,16 @@ private func throttleText(_ mask: Int) -> String {
     return parts.joined(separator: " · ")
 }
 
-private func isThrottling(_ mask: Int) -> Bool {
+func isThrottling(_ mask: Int) -> Bool {
     mask >= 0 && (mask & throttleRealBits) != 0
+}
+
+/// BAR1 as the card really has it: free space when RUSD reports it, otherwise the window NVRM placed (and,
+/// when that window covers all of VRAM, a note that Resizable BAR is on).
+func bar1Text(_ s: Snapshot) -> String {
+    if s.bar1Free > 0 { return "\(s.bar1Free) / \(s.bar1Total) MB" }
+    if s.vramTotalMB > 0 && s.bar1Total >= s.vramTotalMB { return "\(s.bar1Total) MB · ReBAR (whole VRAM)" }
+    return "\(s.bar1Total) MB"
 }
 
 /// Green below 60 C, amber up to 75 C, red above — the same thresholds NVIDIA tools use for "hot".
@@ -237,22 +248,23 @@ enum TempUnit {
     static var shortMark: String { "°" }
 }
 
-private func tempColor(_ t: Int) -> NSColor {
+/// Cool, warm, hot: the default label ink (white on a dark menu) while cold, then orange, then red.
+func tempColor(_ t: Int) -> NSColor {
     if t >= 75 { return .systemRed }
     if t >= 60 { return .systemOrange }
-    return .systemGreen
+    return .labelColor
 }
 
 /* GDDR7 idles around 60 C and sits near 80 C under a bandwidth load, so the core thresholds would paint it
  * orange all day. Same three states as the core, shifted up: green while normal, orange once it is running
  * hotter than a memory load should take it, red in throttling territory. */
-private func vramTempColor(_ t: Int) -> NSColor {
+func vramTempColor(_ t: Int) -> NSColor {
     if t >= 92 { return .systemRed }
     if t >= 80 { return .systemOrange }
-    return .systemGreen
+    return .labelColor
 }
 
-private func loadColor(_ fraction: Double) -> NSColor {
+func loadColor(_ fraction: Double) -> NSColor {
     if fraction >= 0.85 { return .systemRed }
     if fraction >= 0.6 { return .systemOrange }
     return .systemBlue
@@ -260,7 +272,7 @@ private func loadColor(_ fraction: Double) -> NSColor {
 
 // ---------------------------------------------------------------- views
 
-private final class BarView: NSView {
+final class BarView: NSView {
     var fraction: Double = 0
     var color: NSColor = .systemBlue
 
@@ -297,7 +309,7 @@ private final class FanRotor {
 }
 
 /// Global animation preference: literal rotor speed, or the smooth proportional one.
-private enum FanSettings {
+enum FanSettings {
     static var useTrueSpeed = false
 }
 
@@ -353,29 +365,24 @@ func drawFanGlyph(in box: NSRect, angle: CGFloat, blades: Int = 7) {
     NSBezierPath(ovalIn: NSRect(x: c.x - hub, y: c.y - hub, width: hub * 2, height: hub * 2)).fill()
 }
 
-/// Fan icon: seven black blades traced from the 5080 FE rotor (narrow at the hub, flaring outwards, long
-/// tip hugging the rim), a solid black hub, transparent gaps and no strokes or other colours.
-private final class SmallFanView: NSView {
-    var rotor: FanRotor?
-    private let bladeCount = 7
-
-    override var isFlipped: Bool { false }
-
-    private func polar(_ c: NSPoint, _ r: CGFloat, _ a: CGFloat) -> NSPoint {
-        NSPoint(x: c.x + r * cos(a), y: c.y + r * sin(a))
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        /* Follow the menu's own appearance, the same way the surrounding rows do: near-white on a dark menu,
-         * near-black on a light one. Hard-coding black made the rotors vanish in dark mode. */
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        NSColor(white: dark ? 0.92 : 0.05, alpha: 1.0).setFill()
-        drawFanGlyph(in: bounds, angle: rotor?.angle ?? 0, blades: bladeCount)
-    }
+/// The small chip that opens the status item: a rounded outline with a filled core, drawn in the bar's own
+/// ink so it reads on a light and on a dark menu bar alike.
+func drawChipGlyph(in box: NSRect) {
+    let side = min(box.width, box.height)
+    let outline = NSBezierPath(roundedRect: NSRect(x: box.midX - side / 2 + 0.7, y: box.midY - side / 2 + 0.7,
+                                                   width: side - 1.4, height: side - 1.4),
+                               xRadius: 2.8, yRadius: 2.8)
+    outline.lineWidth = 1.2
+    outline.stroke()
+    let core = side * 0.32
+    NSBezierPath(roundedRect: NSRect(x: box.midX - core / 2, y: box.midY - core / 2,
+                                     width: core, height: core),
+                 xRadius: 1, yRadius: 1).fill()
 }
 
+
 /// Icon that can breathe / blink / show tiny animated bars, driven by the same 30 Hz menu timer.
-private final class LiveIconView: NSView {
+final class LiveIconView: NSView {
     enum Effect {
         case none
         case pulse(amp: Double, hz: Double)      // scale breathing (hot / high load)
@@ -471,15 +478,16 @@ func L(_ zh: String, _ hant: String, _ en: String) -> String {
 // ---------------------------------------------------------------- app
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private var statusItem: NSStatusItem!
+    var statusItem: NSStatusItem!
     private var timer: Timer?
-    private var last = Snapshot()
+    var last = Snapshot()
+    var sys = SystemSnapshot()      /* memory, disk, CPU, network, battery — see SystemStats.swift */
     private var cpu = CPUStatus()      /* IntelHybridCores readout, refreshed when a menu is built */
     private var barRotors: [Int: FanRotor] = [:]   /* menu bar rotors, one per fan */
     private var barTextWidth: CGFloat = 0          /* frozen so numbers changing never resize the item */
     private var barTimer: Timer?
 
-    private let menuWidth: CGFloat = 396
+    let menuWidth: CGFloat = 396
     private let rowHeight: CGFloat = 22
 
     private let showTempKey = "showTemp", showPowerKey = "showPower"
@@ -487,18 +495,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let showVRAMKey = "showVRAM"
     private let showFanKey = "showFan", showUtilKey = "showUtil"
     private let trueFanSpeedKey = "fanTrueSpeed"
+    /* Whole-machine fields: CPU load and temperature, memory, disk, network and battery. Each is a separate
+     * switch because the bar has room for only so much. */
+    let showCPULoadKey = "showCPULoad", showCPUTempKey = "showCPUTemp", showRAMKey = "showRAM"
+    let showDiskKey = "showDisk", showNetKey = "showNet", showBatteryKey = "showBattery"
+    let colorKey = "colorReadings"
 
-    private var dataMenu: NSMenu!
     private var optionsMenu: NSMenu!
     private var liveViews: [NSView] = []
     private var suppressLiveRegistration = false   /* building a throwaway menu for a value sync */
-    private var rotors: [Int: FanRotor] = [:]
-    private var lastTick: CFTimeInterval = 0
     private var animTimer: Timer?
     private var menuOpen = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         LoginItem.repairIfNeeded()      /* keep the agent pointing at this copy after an update or a move */
+        PanelController.shared.model.applySavedLightingAtLaunch()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.target = self
         statusItem.button?.action = #selector(handleClick(_:))
@@ -532,59 +543,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         barTimer.map { RunLoop.main.add($0, forMode: .common) }
+        /* The desktop widget rides the same 2 s tick; it starts on unless it was switched off. */
+        DesktopWidgetController.shared.ingest(last)
+        DesktopWidgetController.shared.onOpenDashboard = { [weak self] in
+            guard let self, let button = self.statusItem.button else { return }
+            PanelController.shared.toggle(relativeTo: button, app: self)
+        }
+        DesktopWidgetController.shared.restoreAtLaunch()
+        /* A read-write NTFS mount must not outlive the app that switched it on: if the last run ended with one
+         * open, put the volume back to read-only now. */
+        NTFSController.shared.restoreStale()
     }
 
-    private func refresh() {
+    func applicationWillTerminate(_ notification: Notification) {
+        DesktopWidgetController.shared.close(remember: true)
+        NTFSController.shared.restoreAll()
+    }
+
+    func refresh() {
         last = readSnapshot()
+        sys = SystemStats.shared.read()
+        PanelController.shared.refreshIfVisible()
+        DesktopWidgetController.shared.ingest(last)
         updateTitle()
-        if menuOpen {
-            syncOpenMenuValues()        /* keep the open menu's numbers live without rebuilding it */
-        }
         /* The closed menus are deliberately not rebuilt here: handleClick() builds the one that is about to
          * open, so a build on this 2 s tick only repeated work on the main thread (it also spawned
          * launchctl for the login-item tick every time). */
     }
 
-    /// Rebuild the data menu off-screen and copy the fresh values into the menu that is currently open.
-    /// The layout is identical (same rows, same order), so matching by position is enough.
-    private func syncOpenMenuValues() {
-        guard let open = dataMenu else { return }
-        suppressLiveRegistration = true
-        let fresh = buildDataMenu()
-        suppressLiveRegistration = false
-        guard fresh.items.count == open.items.count else { return }
-        for (old, new) in zip(open.items, fresh.items) {
-            guard let oldView = old.view, let newView = new.view,
-                  oldView.subviews.count == newView.subviews.count else { continue }
-            for (a, b) in zip(oldView.subviews, newView.subviews) {
-                if let ta = a as? NSTextField, let tb = b as? NSTextField {
-                    if ta.stringValue != tb.stringValue { ta.stringValue = tb.stringValue }
-                    if ta.textColor != tb.textColor { ta.textColor = tb.textColor }
-                } else if let ba = a as? BarView, let bb = b as? BarView {
-                    ba.fraction = bb.fraction
-                    ba.color = bb.color
-                    ba.needsDisplay = true
-                } else if let ia = a as? LiveIconView, let ib = b as? LiveIconView {
-                    ia.effect = ib.effect
-                    ia.tint = ib.tint
-                    ia.needsDisplay = true
-                }
-            }
-        }
-    }
-
-    // ---- menu delegate: animate the fans only while the menu is on screen
+    // ---- menu delegate: animate the live icons only while the menu is on screen
 
     func menuWillOpen(_ menu: NSMenu) {
         menuOpen = true
         animTimer?.invalidate()
-        lastTick = CACurrentMediaTime()
         animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             guard let self else { return }
-            let now = CACurrentMediaTime()
-            let dt = min(0.1, now - self.lastTick)
-            self.lastTick = now
-            for rotor in self.rotors.values { rotor.step(dt: dt) }
             for v in self.liveViews { v.needsDisplay = true }
         }
         RunLoop.main.add(animTimer!, forMode: .common)
@@ -605,9 +598,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             optionsMenu.delegate = self
             statusItem.menu = optionsMenu
         } else {
-            dataMenu = buildDataMenu()
-            dataMenu.delegate = self
-            statusItem.menu = dataMenu
+            /* Left click opens the glass dashboard panel; state changes and the tools live in the
+             * right-click menu. */
+            PanelController.shared.toggle(relativeTo: sender, app: self)
+            return
         }
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
@@ -617,14 +611,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Single source of truth for the menu-bar display defaults. The menu checkmarks and the renderer both
     /// read this, so they can never disagree (the fan rotors are the one item that is off by default).
-    private func defaultFor(_ key: String) -> Bool {
+    func defaultFor(_ key: String) -> Bool {
         switch key {
-        case showFanKey: return false
+        case showFanKey, showNetKey: return false
         default: return true
         }
     }
 
-    private func on(_ key: String, default def: Bool) -> Bool {
+    func on(_ key: String, default def: Bool) -> Bool {
         if UserDefaults.standard.object(forKey: key) == nil { return def }
         return UserDefaults.standard.bool(forKey: key)
     }
@@ -639,7 +633,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return dark ? .white : .black
     }
 
-    private func updateTitle() {
+    func updateTitle() {
         guard let button = statusItem.button else { return }
         if !last.loaded {
             button.image = nil
@@ -662,11 +656,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// N spinning rotors (one per detected fan) plus two compact text lines. Drawn into a template image so
     /// AppKit tints it like any system status item.
-    private func menuBarImage() -> NSImage {
-        let iconSide: CGFloat = 16      // same size as the rotor drawn in the menu rows
+    func menuBarImage() -> NSImage {
+        let iconSide: CGFloat = 17      // same size as the rotor drawn in the menu rows
         let iconGap: CGFloat = 2
-        let line1Font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
-        let line2Font = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .regular)
+        let line1Font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
 
         func width(_ text: String, _ font: NSFont) -> CGFloat {
             ceil((text as NSString).size(withAttributes: [.font: font]).width)
@@ -674,53 +667,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         /* Fixed slots: each field reserves the width of its widest plausible value, so a reading going
          * 9 → 10 or 99 → 100 never changes the item's width. */
-        struct Slot { let text: String; let width: CGFloat; let font: NSFont }
-        var topSlots: [Slot] = []
-        var bottomSlots: [Slot] = []
+        struct Slot { let text: String; let width: CGFloat; let font: NSFont; let color: NSColor?; let lead: CGFloat; let divider: Bool }
+        var slots: [Slot] = []
+        let ink = barInk()
+        let colored = on(colorKey, default: defaultFor(colorKey))
 
+        /* Cool readings keep the bar's own ink (white on a dark bar, black on a light one), warm ones turn
+         * orange and hot ones red — the same rule the panel uses, so both surfaces agree. */
+        func reading(_ value: Double, warn: Double, hot: Double) -> NSColor {
+            colored ? ReadingColor.of(value, warn: warn, hot: hot, base: ink) : ink
+        }
+        func slot(_ text: String, _ reserve: String, _ color: NSColor,
+                  lead: CGFloat = 0, divider: Bool = false) -> Slot {
+            Slot(text: text, width: width(reserve, line1Font), font: line1Font, color: color,
+                 lead: lead, divider: divider)
+        }
+        func gigabytes(_ bytes: Int64) -> Int { Int((Double(bytes) / 1_073_741_824).rounded()) }
+
+        /* One line, four groups: the card's core trio, its memory and clock, the machine, the network.
+         * Every group starts with a hairline divider, so the run of numbers stays readable without a second
+         * row pushing the item taller than the menu bar. */
         if on(showTempKey, default: defaultFor(showTempKey)) {
-            topSlots.append(Slot(text: "\(TempUnit.value(last.temp))°", width: width("88°", line1Font), font: line1Font))
+            slots.append(slot("\(TempUnit.value(last.temp))°", "88°",
+                              reading(Double(last.temp), warn: 60, hot: 75)))
         }
         if on(showUtilKey, default: defaultFor(showUtilKey)) {
-            topSlots.append(Slot(text: "\(last.util)%", width: width("888%", line1Font), font: line1Font))
+            slots.append(slot("\(last.util)%", "888%", reading(Double(last.util), warn: 60, hot: 85)))
+        }
+        if on(showPowerKey, default: defaultFor(showPowerKey)) {
+            let fraction = last.limitMW > 0 ? Double(last.powerMW) / Double(last.limitMW) * 100 : 0
+            slots.append(slot("\(last.powerMW / 1000)W", "999W", reading(fraction, warn: 60, hot: 85)))
+        }
+        if on(showClocksKey, default: defaultFor(showClocksKey)) {
+            slots.append(slot("\(last.gpcMHz)MHz", "9999MHz", ink, lead: 4, divider: !slots.isEmpty))
         }
         if on(showVRAMKey, default: defaultFor(showVRAMKey)), last.vramUsedMB > 0 {
             let usedGB = Double(last.vramUsedMB) / 1024.0
             let usedText = usedGB < 10 ? String(format: "%.1f", usedGB) : String(format: "%.0f", usedGB)
-            topSlots.append(Slot(text: "\(usedText)G", width: width("8.8G", line1Font), font: line1Font))
+            let fraction = last.vramTotalMB > 0 ? Double(last.vramUsedMB) / Double(last.vramTotalMB) * 100 : 0
+            slots.append(slot("\(usedText)G", "8.8G", reading(fraction, warn: 60, hot: 85)))
         }
-        if on(showClocksKey, default: defaultFor(showClocksKey)) {
-            bottomSlots.append(Slot(text: "\(last.gpcMHz)MHz", width: width("9999MHz", line2Font), font: line2Font))
+        if on(showRAMKey, default: defaultFor(showRAMKey)), sys.memTotal > 0 {
+            slots.append(slot("\(gigabytes(Int64(sys.memUsed)))G", "128G",
+                              reading(sys.memFraction * 100, warn: 75, hot: 90),
+                              lead: 4, divider: !slots.isEmpty))
         }
-        if on(showPowerKey, default: defaultFor(showPowerKey)) {
-            bottomSlots.append(Slot(text: "\(last.powerMW / 1000)W", width: width("999W", line2Font), font: line2Font))
+        if on(showDiskKey, default: defaultFor(showDiskKey)), sys.diskTotal > 0 {
+            slots.append(slot("\(gigabytes(sys.diskFree))G", "999G",
+                              reading(sys.diskUsedFraction * 100, warn: 75, hot: 90)))
+        }
+        if on(showCPULoadKey, default: defaultFor(showCPULoadKey)) {
+            slots.append(slot("\(Int((sys.cpuLoad * 100).rounded()))%", "100%",
+                              reading(sys.cpuLoad * 100, warn: 60, hot: 85)))
+        }
+        if let cpuTemp = sys.cpuTemp, on(showCPUTempKey, default: defaultFor(showCPUTempKey)) {
+            slots.append(slot("\(TempUnit.value(cpuTemp))°", "88°",
+                              reading(Double(cpuTemp), warn: 75, hot: 90)))
+        }
+        if on(showBatteryKey, default: defaultFor(showBatteryKey)), sys.battery >= 0 {
+            slots.append(slot("\(sys.battery)%", "100%",
+                              reading(Double(100 - sys.battery), warn: 50, hot: 80),
+                              lead: 4, divider: !slots.isEmpty))
+        }
+        if on(showNetKey, default: defaultFor(showNetKey)) {
+            /* The arrow is part of the reading, so an idle link shows "↓0" instead of a bare "0" that reads
+             * like a broken field. */
+            slots.append(slot("↓" + CompactRate.text(sys.netDown), "↓9.9M", ink,
+                              lead: 4, divider: !slots.isEmpty))
         }
 
-        if topSlots.isEmpty && bottomSlots.isEmpty {
-            topSlots = [Slot(text: "\(TempUnit.value(last.temp))°", width: width("88°", line1Font), font: line1Font)]
+        if slots.isEmpty {
+            slots = [slot("\(TempUnit.value(last.temp))°", "88°", ink)]
         }
-        if topSlots.isEmpty { topSlots = bottomSlots; bottomSlots = [] }
 
-        func slotsWidth(_ slots: [Slot]) -> CGFloat {
-            slotGap * CGFloat(max(0, slots.count - 1)) + slots.reduce(0) { $0 + $1.width }
-        }
-        /* Compact gaps inside each line. The only column that is forced to line up is the last one, so the
-         * power on line two starts exactly under the VRAM on line one. The item width is frozen once, so
-         * digits changing never resize it. */
+        /* Compact gaps inside each line, plus the extra room a group separator needs. The item width is frozen
+         * once, so digits changing never resize it. */
         let slotGap: CGFloat = 2.5
+        let dividerRoom: CGFloat = 4.5
 
         func lineWidth(_ slots: [Slot]) -> CGFloat {
-            slotGap * CGFloat(max(0, slots.count - 1)) + slots.reduce(0) { $0 + $1.width }
+            var total: CGFloat = 0
+            for (index, slot) in slots.enumerated() {
+                total += slot.lead + (slot.divider ? dividerRoom : 0) + slot.width
+                if index < slots.count - 1 { total += slotGap }
+            }
+            return total
         }
 
-        // x offset of the last field's column, taken from the wider line.
-        let topLastX = lineWidth(topSlots) - (topSlots.last?.width ?? 0)
-        let bottomLastX = bottomSlots.isEmpty ? 0 : lineWidth(bottomSlots) - (bottomSlots.last?.width ?? 0)
-        let lastColumnX = max(topLastX, bottomLastX)
-        let lastColumnWidth = max(topSlots.last?.width ?? 0, bottomSlots.last?.width ?? 0)
-
+        /* Frozen once, so a reading ticking over never resizes the item. */
         if barTextWidth == 0 {
-            barTextWidth = ceil(lastColumnX + lastColumnWidth) + 6
+            barTextWidth = ceil(lineWidth(slots)) + 6
         }
         let textWidth = barTextWidth
 
@@ -735,17 +771,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             rotor.targetRevPerSec = FanSettings.useTrueSpeed ? real : min(2.5, real / 10.0)
         }
 
+        let chipSide: CGFloat = 13
+        let chipGap: CGFloat = 4
         let fansWidth = shownFans > 0
             ? CGFloat(shownFans) * iconSide + CGFloat(shownFans - 1) * iconGap + 3
             : 0
-        let width = 1 + fansWidth + textWidth + 1
+        /* chip · fans · text: one fixed left block, so the fields never shift when the rotors appear. */
+        let leading = 1 + chipSide + chipGap + fansWidth
+        let width = leading + textWidth + 1
         let height: CGFloat = 22
 
         let rotorAngles: [CGFloat] = (0..<shownFans).map { barRotors[$0]?.angle ?? 0 }
-        let ink = barInk()
         let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
             ink.setFill()
-            var x: CGFloat = 1
+            ink.setStroke()
+            drawChipGlyph(in: NSRect(x: 1, y: (height - chipSide) / 2, width: chipSide, height: chipSide))
+            var x: CGFloat = 1 + chipSide + chipGap
             for i in 0..<shownFans {
                 let angle = i < rotorAngles.count ? rotorAngles[i] : 0
                 drawFanGlyph(in: NSRect(x: x, y: (height - iconSide) / 2, width: iconSide, height: iconSide),
@@ -755,34 +796,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             func drawLine(_ slots: [Slot], baselineY: CGFloat) {
                 guard !slots.isEmpty else { return }
-                var cursor = 1 + fansWidth
-                for (i, slot) in slots.enumerated() {
-                    var x = cursor
-                    /* the last field of either line sits at the shared last-column offset */
-                    if i == slots.count - 1 {
-                        x = 1 + fansWidth + lastColumnX
+                var cursor = leading
+                for slot in slots {
+                    cursor += slot.lead
+                    if slot.divider {
+                        ink.withAlphaComponent(0.28).setFill()
+                        NSBezierPath(rect: NSRect(x: cursor + 1, y: (height - 12) / 2,
+                                                  width: 0.6, height: 12)).fill()
+                        ink.setFill()
+                        cursor += dividerRoom
                     }
-                    (slot.text as NSString).draw(at: NSPoint(x: x, y: baselineY),
-                                                 withAttributes: [.font: slot.font, .foregroundColor: ink])
+                    (slot.text as NSString).draw(at: NSPoint(x: cursor, y: baselineY),
+                                                 withAttributes: [.font: slot.font, .foregroundColor: slot.color ?? ink])
                     cursor += slot.width + slotGap
                 }
             }
 
-            /* Centre the two text rows optically: digits have no descenders, so the block height is the two
-             * cap heights plus one gap, and that block — not the full font line boxes — is what gets centred. */
-            let cap1 = line1Font.capHeight
-            let cap2 = line2Font.capHeight
-            let lineGap: CGFloat = 1.6
-            let blockHeight = bottomSlots.isEmpty ? cap1 : cap1 + lineGap + cap2
-            let blockBottom = ((height - blockHeight) / 2).rounded()
-            let baseline1 = blockBottom + cap2 + lineGap       // line one's cap bottom, above line two's cap top
-            let baseline2 = blockBottom
-            let descent1 = abs(line1Font.descender)
-            let descent2 = abs(line2Font.descender)
-            drawLine(topSlots, baselineY: baseline1 - descent1)
-            if !bottomSlots.isEmpty {
-                drawLine(bottomSlots, baselineY: baseline2 - descent2)
-            }
+            /* One row: centre the cap band rather than the font's full line box, so the digits sit in the
+             * middle of the bar instead of a few points low. */
+            /* NSString.draw(at:) anchors the bottom of the line box, not the baseline, and the digits use only
+             * the upper part of that box. Centring the whole line box (measured: ink rows 7…14 of 22) puts
+             * the digits on row 10.5 — the same middle line as the chip glyph and the rotors. */
+            let lineBox = line1Font.ascender - line1Font.descender
+            let baseline = ((height - lineBox) / 2).rounded(.down)
+            drawLine(slots, baselineY: baseline)
             return true
         }
         /* Not a template: the ink is already drawn, so AppKit must not re-tint it. */
@@ -790,66 +827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return image
     }
 
-    // ---- building blocks
-
-    /// Card name plus VRAM on the first line, PCIe link (and a merge of the throttle reason) on the second.
-    private func gpuHeaderRow() -> NSMenuItem {
-        let width = menuWidth, height: CGFloat = 40
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-
-        let gpu = GPUIdentity.current()
-        let gpuName = gpu?.name ?? "NVIDIA GPU"
-        /* VRAM from the kext when it has it, otherwise the card's own VRAM,totalMB property. */
-        let vramMB = last.vramTotalMB > 0 ? last.vramTotalMB : (gpu?.vramMB ?? 0)
-        let nameText = vramMB > 0
-            ? "\(gpuName) \(Int((Double(vramMB) / 1024.0).rounded()))GB"
-            : gpuName
-        let name = NSTextField(labelWithString: nameText)
-        name.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        name.textColor = .labelColor
-        name.frame = NSRect(x: 16, y: 20, width: width - 32, height: 17)
-        name.lineBreakMode = .byTruncatingTail
-
-        let detail = pcieText()
-        let slot = NSTextField(labelWithString: detail)
-        slot.font = NSFont.systemFont(ofSize: 11)
-        slot.textColor = .secondaryLabelColor
-        slot.frame = NSRect(x: 16, y: 4, width: width - 32, height: 15)
-        slot.lineBreakMode = .byTruncatingTail
-
-        v.addSubview(name)
-        v.addSubview(slot)
-        let item = NSMenuItem()
-        item.view = v
-        return item
-    }
-
-    /// Same three fields System Information lists for a GPU: bus, link speed in GT/s and lane width.
-    private func pcieText() -> String {
-        var parts: [String] = []
-        if last.pcieGen > 0 {
-            let bus: String
-            switch GPUIdentity.current()?.bus {
-            case .thunderbolt: bus = L("雷雳", "雷靂", "Thunderbolt")
-            default:           bus = "PCIe"
-            }
-            parts.append(L("总线 ", "匯流排 ", "Bus ") + bus)
-            parts.append(L("链接速度 ", "連結速度 ", "Link speed ") + gtsText(for: last.pcieGen))
-        }
-        if last.pcieWidth > 0 {
-            parts.append(L("PCIe Lane 宽度 x", "PCIe Lane 寬度 x", "PCIe lane width x") + "\(last.pcieWidth)")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    /// GT/s per lane for a PCIe generation, the way System Information writes it (8.0 GT/s, 32.0 GT/s, …).
-    private func gtsText(for generation: Int) -> String {
-        let table: [Int: Double] = [1: 2.5, 2: 5.0, 3: 8.0, 4: 16.0, 5: 32.0, 6: 64.0]
-        guard let rate = table[generation] else { return "?\(generation) GT/s" }
-        return rate == rate.rounded() ? String(format: "%.1f GT/s", rate) : String(format: "%.1f GT/s", rate)
-    }
-
-    private func sectionHeader(_ text: String) -> NSMenuItem {
+    func sectionHeader(_ text: String) -> NSMenuItem {
         let width = menuWidth, height: CGFloat = 20
         let v = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         let l = NSTextField(labelWithString: text.uppercased())
@@ -865,7 +843,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// A group that belongs to the section above it (the process list under GPU utilisation). Same type as a
     /// section header, but padded on top so the two levels read differently.
-    private func subHeader(_ text: String) -> NSMenuItem {
+    func subHeader(_ text: String) -> NSMenuItem {
         let width = menuWidth, height: CGFloat = 24
         let v = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         let l = NSTextField(labelWithString: text.uppercased())
@@ -879,7 +857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    private func row(_ label: String, _ value: String,
+    func row(_ label: String, _ value: String,
                      color: NSColor = .labelColor,
                      symbol: String? = nil,
                      labelColor: NSColor = .secondaryLabelColor,
@@ -953,45 +931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    /// Compact row: one small spinning fan per row with the live reading. The row is only 34 pt tall, so a
-    /// single fan and a pair both look balanced.
-    private func fanRow(index: Int, rpm: Int, label: String? = nil, showPercent: Bool = true) -> NSMenuItem {
-        let width = menuWidth
-        let height: CGFloat = 28
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-
-        let rotor = rotors[index] ?? FanRotor()
-        rotors[index] = rotor
-        let real = Double(rpm) / 60.0
-        rotor.targetRevPerSec = FanSettings.useTrueSpeed ? real : min(2.5, real / 10.0)
-
-        let fan = SmallFanView(frame: NSRect(x: 12, y: (height - 16) / 2, width: 16, height: 16))
-        fan.rotor = rotor
-        v.addSubview(fan)
-        liveViews.append(fan)
-
-        let l = NSTextField(labelWithString: label ?? (L("风扇", "風扇", "Fan") + " \(index + 1)"))
-        l.font = NSFont.systemFont(ofSize: 12)
-        l.textColor = .secondaryLabelColor
-        l.frame = NSRect(x: 36, y: 6, width: 90, height: 16)
-        v.addSubview(l)
-
-        let pct = last.fanMax > 0 ? Int((Double(rpm) / Double(last.fanMax) * 100).rounded()) : 0
-        let rpmText = rpm > 0 ? "\(rpm) " + L("转/分", "轉/分", "RPM") : L("停转", "停轉", "Stopped")
-        let r = NSTextField(labelWithString: rpm > 0 && showPercent ? rpmText + " · \(pct)%" : rpmText)
-        r.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        r.textColor = rpm > 0 ? .labelColor : .tertiaryLabelColor
-        r.alignment = .right
-        r.frame = NSRect(x: 130, y: 6, width: width - 144, height: 16)
-        v.addSubview(r)
-
-        let item = NSMenuItem()
-        item.view = v
-        item.isEnabled = false
-        return item
-    }
-
-    private func action(_ title: String, _ sel: Selector, symbol: String? = nil) -> NSMenuItem {
+    func action(_ title: String, _ sel: Selector, symbol: String? = nil) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
         item.target = self
         if let s = symbol, let img = NSImage(systemSymbolName: s, accessibilityDescription: nil) {
@@ -1001,7 +941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    private func toggleItem(_ title: String, key: String, default def: Bool? = nil) -> NSMenuItem {
+    func toggleItem(_ title: String, key: String, default def: Bool? = nil) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(toggleTitleOption(_:)), keyEquivalent: "")
         item.target = self
         item.representedObject = key
@@ -1009,229 +949,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    // ---- menu
 
-    /// Red for really busy clients, orange for warm ones, secondary for the rest.
-    private func procColor(_ percent: Double) -> NSColor {
-        if percent >= 80 { return .systemRed }
-        if percent >= 50 { return .systemOrange }
-        return .secondaryLabelColor
-    }
-
-    private func buildDataMenu() -> NSMenu {
-        cpu = CPUStatus.read()
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        if !suppressLiveRegistration { liveViews.removeAll() }
-
-        if !last.loaded {
-            menu.addItem(sectionHeader(L("状态", "狀態", "Status")))
-            menu.addItem(row("SMCNvidiaGPU.kext", L("未加载", "未載入", "not loaded"), color: .systemRed, symbol: "exclamationmark.triangle"))
-            addCPUSection(menu)
-            menu.addItem(.separator())
-            menu.addItem(row(L("右键", "右鍵", "Right click"), L("更多选项", "更多選項", "More options"), color: .tertiaryLabelColor, symbol: "cursorarrow.click.2"))
-            return menu
-        }
-
-        menu.addItem(gpuHeaderRow())
-        if let metal = MetalInfo.version {
-            menu.addItem(row(L("Metal 支持", "Metal 支援", "Metal support"), metal))
-        }
-        menu.addItem(.separator())
-        menu.addItem(sectionHeader(L("功耗与温度", "功耗與溫度", "Power & temperature")))
-        menu.addItem(row(L("核心温度", "核心溫度", "Core temperature"), "\(TempUnit.value(last.temp)) \(TempUnit.mark)", color: tempColor(last.temp), symbol: "thermometer.medium",
-                         iconTint: tempColor(last.temp),
-                         effect: last.temp >= 75 ? .pulse(amp: 0.18, hz: 1.2) : .none))
-        if last.vramTemp > 0 {
-            menu.addItem(row(L("显存温度", "顯存溫度", "VRAM temperature"), "\(TempUnit.value(last.vramTemp)) \(TempUnit.mark)",
-                             color: vramTempColor(last.vramTemp), symbol: "thermometer.medium",
-                             iconTint: vramTempColor(last.vramTemp)))
-        }
-        let powerFrac = last.limitMW > 0 ? Double(last.powerMW) / Double(last.limitMW) : 0
-        menu.addItem(row(L("功耗（平均）", "功耗（平均）", "Average power"), watts(last.powerMW), symbol: "bolt.fill",
-                         iconTint: powerFrac > 0.85 ? .systemRed : (powerFrac > 0.6 ? .systemOrange : .systemYellow),
-                         effect: powerFrac > 0.5 ? .pulse(amp: 0.10, hz: 2.2) : .none,
-                         bar: last.limitMW > 0 ? (powerFrac, loadColor(powerFrac)) : nil))
-        if last.instMW > 0 { menu.addItem(row(L("功耗（瞬时）", "功耗（瞬時）", "Instant power"), watts(last.instMW), symbol: "bolt")) }
-        if last.tgpMW > 0 { menu.addItem(row("TGP", watts(last.tgpMW), symbol: "gauge.with.dots.needle.33percent")) }
-        if last.limitMW > 0 {
-            let text = last.limitReqMW > 0 && last.limitReqMW != last.limitMW
-                ? "\(watts(last.limitMW))  ←  \(watts(last.limitReqMW))"
-                : watts(last.limitMW)
-            menu.addItem(row(L("功率上限", "功率上限", "Power limit"), text, symbol: "speedometer"))
-        }
-        if last.tgpPresent {
-            let v: String
-            if last.tgpEnable == 0 { v = L("不跟随电源", "不跟隨電源", "fixed") }
-            else if last.tgpAC < 0 { v = L("跟随电源 · 未知", "跟隨電源 · 未知", "follows source · unknown") }
-            else if last.tgpAC > 0 { v = L("跟随电源 · 交流", "跟隨電源 · 交流", "follows source · mains") }
-            else { v = L("跟随电源 · 电池", "跟隨電源 · 電池", "follows source · battery") }
-            menu.addItem(row(L("电源预算", "電源預算", "Power budget"), v, symbol: "powerplug"))
-        }
-
-        menu.addItem(.separator())
-        if last.fans.isEmpty && !last.systemFans.isEmpty {
-            menu.addItem(sectionHeader(L("风扇（系统）", "風扇（系統）", "Fans (system)")))
-            for (i, fan) in last.systemFans.enumerated() {
-                menu.addItem(fanRow(index: i, rpm: fan.rpm, label: fan.name, showPercent: false))
-            }
-            if last.fanBoost >= 0 {
-                menu.addItem(row(L("风扇加速", "風扇加速", "Cooler Boost"),
-                                 last.fanBoost == 1 ? L("开启", "開啟", "on") : L("关闭", "關閉", "off"),
-                                 color: last.fanBoost == 1 ? .systemOrange : .secondaryLabelColor,
-                                 symbol: "wind"))
-            }
-        } else {
-            menu.addItem(sectionHeader(L("风扇", "風扇", "Fan")))
-            if last.fans.isEmpty {
-                menu.addItem(row(L("风扇", "風扇", "Fan"), L("停转（Zero RPM）", "停轉（Zero RPM）", "Stopped (Zero RPM)"), color: .secondaryLabelColor, symbol: "fanblades.slash"))
-            }
-            for (i, rpm) in last.fans.enumerated() {
-                menu.addItem(fanRow(index: i, rpm: rpm))
-            }
-        }
-
-        menu.addItem(.separator())
-        menu.addItem(sectionHeader(L("负载", "負載", "Load")))
-        menu.addItem(row(L("GPU 利用率", "GPU 使用率", "GPU utilization"), "\(last.util) %", symbol: "chart.bar.fill",
-                         effect: .bars(value: Double(last.util) / 100.0, color: loadColor(Double(last.util) / 100.0)),
-                         bar: (Double(last.util) / 100.0, loadColor(Double(last.util) / 100.0))))
-        if !last.procList.isEmpty {
-            menu.addItem(subHeader(L("占用最高的进程", "佔用最高的進程", "Top GPU processes")))
-            for entry in last.procList.prefix(5) {
-                let percent = Double(entry.raw) / 100.0
-                menu.addItem(row(GPUProcess.name(for: entry.pid),
-                                 String(format: "%.1f %%", percent),
-                                 color: procColor(percent),
-                                 labelColor: .labelColor,
-                                 labelWeight: .medium,
-                                 icon: GPUProcess.icon(for: entry.pid)))
-            }
-        }
-        menu.addItem(row(L("引擎", "引擎", "Engines"), L("FB\(last.fb)%  编\(last.enc)%  解\(last.dec)%   JPG\(last.jpg)%   OFA\(last.ofa)%", "FB\(last.fb)%  編\(last.enc)%  解\(last.dec)%   JPG\(last.jpg)%   OFA\(last.ofa)%", "FB \(last.fb)%  enc \(last.enc)%  dec \(last.dec)%   jpg \(last.jpg)%   ofa \(last.ofa)%"), symbol: "square.stack.3d.up"))
-
-        menu.addItem(.separator())
-        menu.addItem(sectionHeader(L("频率与显存", "頻率與顯存", "Clocks & VRAM")))
-        menu.addItem(row(L("核心频率", "核心頻率", "Core clock"), "\(last.gpcMHz) MHz", symbol: "cpu"))
-        menu.addItem(row(L("显存频率", "顯存頻率", "Memory clock"), "\(last.dramMHz) MHz", symbol: "memorychip"))
-        if last.nvdMHz > 0 { menu.addItem(row(L("NVD 频率", "NVD 頻率", "NVD clock"), "\(last.nvdMHz) MHz", symbol: "waveform.path")) }
-        if last.vramTotalMB > 0 {
-            let f = Double(last.vramUsedMB) / Double(last.vramTotalMB)
-            menu.addItem(row(L("显存占用", "顯存佔用", "VRAM used"), "\(last.vramUsedMB) / \(last.vramTotalMB) MB", symbol: "internaldrive",
-                             bar: (f, loadColor(f))))
-        }
-        menu.addItem(row("P-State", "P\(last.pstate)", symbol: "leaf"))
-
-        menu.addItem(.separator())
-        if last.throttle >= 0 {
-            let throttling = isThrottling(last.throttle)
-            menu.addItem(sectionHeader(L("限制", "限制", "Limits")))
-            menu.addItem(row(L("降频原因", "降頻原因", "Throttle reason"), throttleText(last.throttle),
-                             color: throttling ? .systemOrange : .labelColor,
-                             symbol: throttling ? "exclamationmark.triangle" : "checkmark.circle",
-                             iconTint: throttling ? .systemOrange : .secondaryLabelColor,
-                             effect: throttling ? .blink(hz: 1.0) : .none))
-        }
-
-        addCPUSection(menu)
-
-        if last.vbios != nil || last.eccCorr > 0 || last.eccUncorr > 0 || last.bar1Total > 0 {
-            menu.addItem(.separator())
-            menu.addItem(sectionHeader(L("其它", "其它", "Other")))
-            if let v = last.vbios { menu.addItem(row("VBIOS", v, symbol: "doc.text")) }
-            if last.eccCorr > 0 || last.eccUncorr > 0 {
-                menu.addItem(row("ECC", L("校正 \(last.eccCorr) · 未校正 \(last.eccUncorr)", "校正 \(last.eccCorr) · 未校正 \(last.eccUncorr)", "corrected \(last.eccCorr) · uncorrected \(last.eccUncorr)"), symbol: "checkmark.shield"))
-            }
-            if last.bar1Total > 0 {
-                menu.addItem(row(L("BAR1 窗口", "BAR1 窗口", "BAR1 window"), "\(last.bar1Free) / \(last.bar1Total) MB", symbol: "rectangle.split.3x1"))
-            }
-        }
-
-        return menu
-    }
-
-    /// CPU section: package temperature, peak clock per core type and the IntelHybridCores profile. Every
-    /// field is optional, because a plugin older than 0.7.0 publishes no telemetry; the section then says
-    /// what is missing instead of showing zeros.
-    private func addCPUSection(_ menu: NSMenu) {
-        if menu.items.last?.isSeparatorItem != true { menu.addItem(.separator()) }
-        menu.addItem(sectionHeader(L("CPU", "CPU", "CPU")))
-
-        let brand = cpu.brand
-            .replacingOccurrences(of: " CPU", with: "")
-            .replacingOccurrences(of: "(R)", with: "")
-            .replacingOccurrences(of: "(TM)", with: "")
-            .replacingOccurrences(of: "13th Gen Intel Core ", with: "")
-            .replacingOccurrences(of: "  ", with: " ")
-        let scheduler = cpu.mode.map { L("模式 \($0)", "模式 \($0)", "mode \($0)") } ?? L("未加载", "未載入", "not loaded")
-        menu.addItem(row(brand.isEmpty ? "CPU" : brand, scheduler,
-                         color: cpu.pluginLoaded ? .secondaryLabelColor : .systemRed, symbol: "cpu"))
-
-        if let t = cpu.temp, t >= 0 {   // -1 = the kext could not read the sensor on this boot
-            menu.addItem(row(L("封装温度", "封裝溫度", "Package temperature"), "\(TempUnit.value(t)) \(TempUnit.mark)",
-                             color: tempColor(t), symbol: "thermometer.medium", iconTint: tempColor(t),
-                             effect: t >= 90 ? .pulse(amp: 0.18, hz: 1.2) : .none))
-        }
-        if let p = cpu.pMHz, p > 0 {   // 0 means the first sample has no APERF/MPERF delta yet
-            menu.addItem(row(L("性能核峰值", "效能核峰值", "P-core peak"), "\(p) MHz", color: .labelColor,
-                             symbol: "bolt.fill", iconTint: .systemOrange))
-        }
-        if let e = cpu.eMHz, e > 0 {
-            menu.addItem(row(L("能效核峰值", "效率核峰值", "E-core peak"), "\(e) MHz", color: .labelColor,
-                             symbol: "bolt", iconTint: .systemTeal))
-        }
-        if let profile = cpu.profile {
-            let name: String
-            let color: NSColor
-            switch profile {
-            case 1: name = L("加速", "加速", "boost"); color = .systemOrange
-            case 2: name = L("保护", "保護", "safeguard"); color = .systemRed
-            default: name = L("普通", "普通", "normal"); color = .secondaryLabelColor
-            }
-            menu.addItem(row(L("功耗配置", "功耗設定", "Power profile"),
-                             cpu.plText.isEmpty ? name : "\(name) · \(cpu.plText)",
-                             color: color, symbol: "speedometer"))
-        }
-        if cpu.ac >= 0 {
-            menu.addItem(row(L("电源", "電源", "Power source"),
-                             cpu.ac > 0 ? L("交流电", "交流電", "mains") : L("电池", "電池", "battery"),
-                             symbol: "powerplug"))
-        }
-        if cpu.thermal {
-            menu.addItem(row(L("温度保护", "溫度保護", "Thermal safeguard"), L("开启", "開啟", "on"),
-                             symbol: "shield.lefthalf.filled"))
-        }
-        if !cpu.pMask.isEmpty {
-            menu.addItem(row(L("核心掩码", "核心遮罩", "Core masks"), "P \(cpu.pMask) · E \(cpu.eMask)",
-                             color: .tertiaryLabelColor, symbol: "square.grid.3x3"))
-        }
-        if !cpu.hwpRep.isEmpty {
-            menu.addItem(row("HWP / EPP", cpu.hwpRep, color: .tertiaryLabelColor, symbol: "waveform.path.ecg"))
-        }
-        if cpu.writable {
-            menu.addItem(row(L("切换配置", "切換設定", "Switch profile"),
-                             L("右键菜单 → CPU 功耗配置", "右鍵選單 → CPU 功耗設定", "right-click menu → CPU power profile"),
-                             color: .tertiaryLabelColor, symbol: "cursorarrow.click.2"))
-        }
-        if !cpu.telemetry && cpu.pluginLoaded {
-            menu.addItem(row(L("遥测", "遙測", "Telemetry"),
-                             L("重启到 0.7.0 后可用", "重啟到 0.7.0 後可用", "available after rebooting to 0.7.0"),
-                             color: .tertiaryLabelColor, symbol: "info.circle"))
-        }
-        if !cpu.pluginLoaded {
-            menu.addItem(row("IntelHybridCores", L("未加载", "未載入", "not loaded"),
-                             color: .systemRed, symbol: "exclamationmark.triangle"))
-        }
-    }
 
     /// Right-click menu: everything that changes state or leaves the app.
-    private func buildOptionsMenu() -> NSMenu {
+    func buildOptionsMenu() -> NSMenu {
         cpu = CPUStatus.read()
         let menu = NSMenu()
         menu.autoenablesItems = false
 
+        menu.addItem(sectionHeader(L("操作", "操作", "Actions")))
+        menu.addItem(action(L("打开面板…", "開啟面板…", "Open dashboard…"), #selector(openDashboard), symbol: "rectangle.on.rectangle"))
         if last.loaded {
-            menu.addItem(sectionHeader(L("操作", "操作", "Actions")))
             menu.addItem(action(L("复制全部", "複製全部", "Copy all"), #selector(copyAll), symbol: "doc.on.doc"))
             menu.addItem(action(L("立即刷新", "立即重新整理", "Refresh now"), #selector(refreshNow), symbol: "arrow.clockwise"))
         }
@@ -1246,6 +974,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem.state = enabledNow ? .on : .off
         menu.addItem(loginItem)
 
+        /* The desktop widget: the same readings the bar carries, plus the detail that does not fit there. */
+        let widgetItem = NSMenuItem(title: L("桌面小组件", "桌面小工具", "Desktop widget"),
+                                    action: #selector(toggleDesktopWidget(_:)), keyEquivalent: "")
+        widgetItem.target = self
+        widgetItem.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
+        widgetItem.state = DesktopWidgetController.shared.isShown ? .on : .off
+        menu.addItem(widgetItem)
+
+        /* The plate variety Apple offers for widgets: frosted (default) or clear. */
+        let glassMenu = NSMenu()
+        let storedGlass = UserDefaults.standard.string(forKey: "desktopWidgetGlass") ?? WidgetGlassStyle.regular.rawValue
+        for style in [WidgetGlassStyle.regular, .clear] {
+            let item = NSMenuItem(title: style.title, action: #selector(setWidgetGlass(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = style.rawValue
+            item.state = storedGlass == style.rawValue ? .on : .off
+            glassMenu.addItem(item)
+        }
+        let glassItem = NSMenuItem(title: L("小组件外观", "小工具外觀", "Widget appearance"), action: nil, keyEquivalent: "")
+        glassItem.image = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: nil)
+        glassItem.submenu = glassMenu
+        menu.addItem(glassItem)
+
         let titleMenu = NSMenu()
         titleMenu.addItem(toggleItem(L("温度", "溫度", "Temperature"), key: showTempKey))
         titleMenu.addItem(toggleItem(L("功耗", "功耗", "Power"), key: showPowerKey))
@@ -1253,6 +1004,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         titleMenu.addItem(toggleItem(L("频率", "頻率", "Clocks"), key: showClocksKey))
         titleMenu.addItem(toggleItem(L("显存", "顯存", "VRAM"), key: showVRAMKey))
         titleMenu.addItem(toggleItem(L("利用率", "使用率", "Utilization"), key: showUtilKey))
+        titleMenu.addItem(toggleItem(L("CPU 负载", "CPU 負載", "CPU load"), key: showCPULoadKey))
+        titleMenu.addItem(toggleItem(L("CPU 温度", "CPU 溫度", "CPU temperature"), key: showCPUTempKey))
+        titleMenu.addItem(toggleItem(L("内存", "記憶體", "Memory"), key: showRAMKey))
+        titleMenu.addItem(toggleItem(L("硬盘剩余", "硬碟剩餘", "Storage free"), key: showDiskKey))
+        titleMenu.addItem(toggleItem(L("网络", "網路", "Network"), key: showNetKey))
+        titleMenu.addItem(toggleItem(L("电池", "電池", "Battery"), key: showBatteryKey))
+        titleMenu.addItem(.separator())
+        titleMenu.addItem(toggleItem(L("按数值着色", "依數值著色", "Colour by value"), key: colorKey))
         let langMenu = NSMenu()
         let stored = UserDefaults.standard.string(forKey: "language") ?? AppLanguage.system.rawValue
         for (title, value) in [("跟随系统 / 跟隨系統 / System", AppLanguage.system.rawValue),
@@ -1291,6 +1050,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cpuItem.isEnabled = cpu.writable
         menu.addItem(cpuItem)
 
+        menu.addItem(.separator())
+        menu.addItem(sectionHeader(L("清理与工具", "清理與工具", "Cleanup & tools")))
+        for item in buildCleanMenuItems() { menu.addItem(item) }
+
         if last.loaded {
             menu.addItem(.separator())
             menu.addItem(sectionHeader(L("状态", "狀態", "Status")))
@@ -1307,6 +1070,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // ---- actions
 
     // ---- autostart (the LaunchAgent installed by app/install.sh; enabled/disabled per user domain)
+
+    @objc private func setWidgetGlass(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let style = WidgetGlassStyle(rawValue: raw) else { return }
+        UserDefaults.standard.set(raw, forKey: "desktopWidgetGlass")
+        DesktopWidgetController.shared.setGlassStyle(style)
+    }
+
+    @objc private func toggleDesktopWidget(_ sender: NSMenuItem) {
+        DesktopWidgetController.shared.toggle()
+        sender.state = DesktopWidgetController.shared.isShown ? .on : .off
+    }
 
     @objc private func toggleFanSpeedMode(_ sender: NSMenuItem) {
         FanSettings.useTrueSpeed.toggle()
@@ -1335,6 +1110,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           "Please check that \(LoginItem.plistURL.path) is writable.")
     }
 
+    /// Re-measures the status item after a menu bar option changed, so the new field shows up at once.
+    func applyBarOptions() {
+        barTextWidth = 0
+        updateTitle()
+    }
+
+    /// The right-click menu is built on demand; this rebuilds it so a toggle flipped in the dashboard and
+    /// the menu never disagree.
+    func rebuildOptionMenus() {
+        optionsMenu = buildOptionsMenu()
+    }
+
     @objc private func quit() { NSApplication.shared.terminate(nil) }
     @objc private func refreshNow() { refresh() }
 
@@ -1357,7 +1144,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func setLanguage(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String else { return }
         UserDefaults.standard.set(raw, forKey: "language")
-        dataMenu = buildDataMenu()
         optionsMenu = buildOptionsMenu()
         updateTitle()
     }
@@ -1371,7 +1157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateTitle()
     }
 
-    @objc private func copyAll() {
+    @objc func copyAll() {
         var lines: [String] = ["SMCNvidiaGPU"]
         if last.vramTemp > 0 { lines.append(L("显存温度: \(TempUnit.value(last.vramTemp)) \(TempUnit.mark)", "顯存溫度: \(TempUnit.value(last.vramTemp)) \(TempUnit.mark)", "VRAM temperature: \(TempUnit.value(last.vramTemp)) \(TempUnit.mark)")) }
         lines.append(L("核心温度: \(TempUnit.value(last.temp)) \(TempUnit.mark)", "核心溫度: \(TempUnit.value(last.temp)) \(TempUnit.mark)", "Core temperature: \(TempUnit.value(last.temp)) \(TempUnit.mark)"))
