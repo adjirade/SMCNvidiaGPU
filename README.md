@@ -218,6 +218,14 @@ Three of driver 2.9's experimental features change what this tool shows, and tha
 
 ![Menu bar](assets/screenshots/menubar.png)
 
+![Status bar](assets/screenshots/bar.png)
+
+![Desktop widget](assets/screenshots/widget.png)
+
+![Tools window](assets/screenshots/tools.png)
+
+![Dashboard](assets/screenshots/dashboard.png)
+
 ## License
 
 MIT, see [LICENSE](LICENSE). RUSD structures and the PCIe bit fields come from NVIDIA open-gpu-kernel-modules (MIT).
