@@ -1,5 +1,9 @@
 # SMCNvidiaGPU
 
+<p align="center">
+  <img src="assets/smcnvidia-icon-256.png?v=1" width="128" alt="SMCNvidiaGPU logo">
+</p>
+
 NVIDIA 显卡的 VirtualSMC 传感器插件。在黑苹果上把温度、功耗、每个风扇的转速、频率、显存和 PCIe
 链路提供给 iStat Menus 等监控工具。
 

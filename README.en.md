@@ -1,5 +1,9 @@
 # SMCNvidiaGPU
 
+<p align="center">
+  <img src="assets/smcnvidia-icon-256.png?v=1" width="128" alt="SMCNvidiaGPU logo">
+</p>
+
 A VirtualSMC sensor plugin for NVIDIA GPUs. On a Hackintosh it exposes temperature, power draw, per-fan
 RPM, clocks, VRAM and the PCIe link to iStat Menus and other monitoring tools.
 
