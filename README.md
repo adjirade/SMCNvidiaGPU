@@ -68,6 +68,20 @@ The menu bar shows temperature, utilization and VRAM on one line, and clocks and
 - Temperatures follow the system setting (System Settings -> General -> Language and Region -> Temperature).
 - The Engines row carries all five engines (FB / enc / dec / JPG / OFA). When the driver clamps the power limit the row reads "effective <- requested". On laptops with the driver's power budget (`nvrmtgp=1`) a Power budget row says whether it follows mains or battery.
 
+## App features
+
+The menu bar app is more than a sensor display. It also includes:
+
+- CPU status readout (temperature, P/E MHz, package limits, AC state) via IntelHybridCores sysctls.
+- System stats: CPU load, memory, disk, network, battery.
+- Cleaner: scans junk files, startup items, login items.
+- NTFS read-write switch: mount NTFS volumes read-write on demand using a helper.
+- Desktop widget: small floating panel with GPU/CPU stats.
+- Dashboard: full window with tabs for GPU, CPU, NTFS, cleaner, etc.
+- MysticLight: control MSI Mystic Light RGB.
+- SMC fans: read system SMC fans on laptops without GPU fan report.
+- Panel controller and tool window for advanced controls.
+
 ## Tested hardware
 
 - RTX 5080 (GB203), macOS 26.7.1, NullMoth driver 3.0 (NVIDIA 620.70.06) and GeekAudio 2.8.1 rc3 (with #479 telemetry)
