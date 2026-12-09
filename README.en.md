@@ -79,6 +79,8 @@ contents and language.
 RTX 5080 (GB203), macOS 26.7.1, [NullMoth driver](https://github.com/nullmoth/nvidia-macos-driver) 3.0 (NVIDIA 620.70.06)
 and [GeekAudio 2.8.1 rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3) (with the #479 telemetry).
 
+Also tested on **MSI Katana 15 B13VFK** (RTX 4060 Laptop GPU, macOS 26.7.3).
+
 ## Compatibility
 
 macOS 27 is not supported yet: everything is verified on macOS 15 and 26 only, and on 27 the kext may fail to load or read nothing.

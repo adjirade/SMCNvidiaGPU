@@ -58,6 +58,8 @@ RUSD 是 GSP 固件维护的共享内存，只有驱动能创建，kext 借驱�
 RTX 5080（GB203），macOS 26.7.1，[NullMoth 驱动](https://github.com/nullmoth/nvidia-macos-driver) 3.0（NVIDIA 620.70.06），
 以及 [GeekAudio 2.8.1 rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)（含 #479 遥测）。
 
+另在 **MSI Katana 15 B13VFK**（RTX 4060 Laptop GPU，macOS 26.7.3）上测试。
+
 ## 兼容性
 
 macOS 27 尚未支持：只在 macOS 15 / 26 上验证过，升级到 27 后 kext 可能加载不上或读不到数据。
