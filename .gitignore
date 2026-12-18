@@ -33,6 +33,16 @@ nvstat/legacy/nvrusd2
 nvstat/legacy/nvrusd3
 nmprobe/gpu_spin
 
+# ── Rust 构建产物 ──
+facecore/target/
+syscore/target/
+faceauth/target/
+faceauth/build/
+
+# ── 可选的大模型（buffalo_l）；app 实际使用 det_500m + w600k_mbf ──
+facecore/models/w600k_r50.onnx
+facecore/models/det_10g.onnx
+
 # ── 编辑器 / 临时文件 ──
 *.swp
 *~

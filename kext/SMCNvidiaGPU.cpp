@@ -45,12 +45,16 @@
 #include <mach-o/loader.h>
 #include <mach-o/fat.h>
 #include <string.h>
+#include <mach-o/nlist.h>
+#include <sys/vnode.h>
+#include <Headers/kern_file.hpp>
 
 #include <VirtualSMCSDK/kern_vsmcapi.hpp>
 #include <Headers/kern_util.hpp>
 
 #include "nvrm_bindings.h"
 #include "nvrm_bindings_legacy.h"
+#include "nvrm_runtime.h"   /* opt-in: decode the layout of an unknown driver build from disk */
 
 #define SMCNVG_LOG(fmt, ...) do { IOLog("SMCNvidiaGPU: " fmt "\n", ##__VA_ARGS__); } while (0)
 
@@ -121,9 +125,19 @@ static char nvgpuvbios_override[64] = "";   /* user-supplied VBIOS version, used
 static int nvgpurombar = 0;                 /* raw PCI expansion ROM BAR value */
 static int nvgpurdrom = 0;                  /* diagnostics: 1 mapped, 2 signature ok, 4 version found, 8 map failed */
 static int nvgpulive = 0, nvgpulayout = 0, nvgpupoll = 0;
+/* How the layout in force was obtained: current:<sha8>, table:<label>, disk, forced:<label>, none. */
+static char nvgpulayoutsrc[48] = "none";
+/* kern.nvgpucmd: 1 = use RM control commands for temperature/utilisation/clocks/P-State, 0 = RUSD only. */
+static int nvgpucmd = 1;
 static int nvgpuforced = 0;      /* set when the kext really bound without a signature match */
 static char nvgpudiscover[160] = "";  /* how the driver's load address was found (for support) */
 static int nvgpufForceArg = 0;   /* nvsmcforce=1 boot argument */
+static bool gNvrmAuto = true;    /* default on; nvsmcauto=0 turns the disk path off */
+static char gNvrmPathArg[256];   /* nvrmpath= boot argument: the only candidate when set */
+static const char *const kNvrmDriverPaths[] = {
+    "/Library/Extensions/NVRM.kext/Contents/MacOS/NVRM",
+    "/System/Library/Extensions/NVRM.kext/Contents/MacOS/NVRM",
+};
 
 /* RM-side sensors are read here now (see nvsmc_rm_* below); the daemon is no longer required. */
 
@@ -257,7 +271,10 @@ SYSCTL_STRING(_kern, OID_AUTO, nvgpuvbios_override, CTLFLAG_RW, nvgpuvbios_overr
 SYSCTL_INT(_kern, OID_AUTO, nvgpurombar, CTLFLAG_RD, &nvgpurombar, 0, "PCI expansion ROM BAR value");
 SYSCTL_INT(_kern, OID_AUTO, nvgpurdrom, CTLFLAG_RD, &nvgpurdrom, 0, "ROM read diagnostics bits");
 SYSCTL_INT(_kern, OID_AUTO, nvgpulive, CTLFLAG_RD, &nvgpulive, 0, "NVIDIA RUSD data updated recently");
+SYSCTL_INT(_kern, OID_AUTO, nvgpucmd, CTLFLAG_RW, &nvgpucmd, 0, "Use RM control commands (0 = RUSD only)");
 SYSCTL_INT(_kern, OID_AUTO, nvgpulayout, CTLFLAG_RD, &nvgpulayout, 0, "NVRM matched nvrm_bindings.h");
+SYSCTL_STRING(_kern, OID_AUTO, nvgpulayoutsrc, CTLFLAG_RD, nvgpulayoutsrc, sizeof nvgpulayoutsrc,
+              "How the layout was matched (current/table/disk/forced)");
 SYSCTL_INT(_kern, OID_AUTO, nvgpupoll, CTLFLAG_RD, &nvgpupoll, 0, "GSP accepted the RUSD poll request");
 SYSCTL_STRING(_kern, OID_AUTO, nvgpustate, CTLFLAG_RD, nvgpustate, sizeof(nvgpustate), "SMCNvidiaGPU last state");
 
@@ -371,6 +388,10 @@ struct NvrmTable {
     UInt64 unlockOff; const unsigned char *sigUnlock;
     UInt64 pmInOff; const unsigned char *sigPmIn;
     UInt64 pmOutOff; const unsigned char *sigPmOut;
+    /* OBJGPU layout this driver build uses; the two generations in the wild differ by 0x120. */
+    UInt32 offClient;    UInt32 offSubdevice;
+    UInt64 offPhysRmapi; UInt64 offRmapiControl;
+    UInt64 offUsdMemdesc; UInt64 offUsdMapbuffer; UInt64 offUsdData;
 };
 
 static const NvrmTable kCurrentTable = {
@@ -383,7 +404,31 @@ static const NvrmTable kCurrentTable = {
     NVRM_OFF_unlock, NVRM_SIG_unlock,
     NVRM_OFF_pmEnter, NVRM_SIG_pmEnter,
     NVRM_OFF_pmExit, NVRM_SIG_pmExit,
+    OFF_HINTERNAL_CLIENT, OFF_HINTERNAL_SUBDEVICE,
+    OFF_PHYSICAL_RMAPI, OFF_RMAPI_CONTROL,
+    OFF_USD_PMEMDESC, OFF_USD_PMAPBUFFER, OFF_USD_DATA,
 };
+
+/* Layout in force for the table that matched. Every table carries its own, because the fields moved
+ * between driver generations; reading a 2.7 driver's OBJGPU with 3.x offsets finds zeros. */
+static UInt32 gOffClient = OFF_HINTERNAL_CLIENT;
+static UInt32 gOffSubdevice = OFF_HINTERNAL_SUBDEVICE;
+static UInt64 gOffPhysRmapi = OFF_PHYSICAL_RMAPI;
+static UInt64 gOffRmapiControl = OFF_RMAPI_CONTROL;
+static UInt64 gOffUsdMemdesc = OFF_USD_PMEMDESC;
+static UInt64 gOffUsdMapbuffer = OFF_USD_PMAPBUFFER;
+static UInt64 gOffUsdData = OFF_USD_DATA;
+
+static void nvrm_use_layout(const NvrmTable &t)
+{
+    gOffClient = t.offClient;
+    gOffSubdevice = t.offSubdevice;
+    gOffPhysRmapi = t.offPhysRmapi;
+    gOffRmapiControl = t.offRmapiControl;
+    gOffUsdMemdesc = t.offUsdMemdesc;
+    gOffUsdMapbuffer = t.offUsdMapbuffer;
+    gOffUsdData = t.offUsdData;
+}
 
 static bool nvrm_apply_table(UInt64 anchor, const NvrmTable &t)
 {
@@ -406,7 +451,14 @@ static bool nvrm_apply_table(UInt64 anchor, const NvrmTable &t)
     gApi.unlock = (void (*)(void))(uintptr_t)(base + t.unlockOff);
     gApi.pmEnter = (int (*)(void))(uintptr_t)(base + t.pmInOff);
     gApi.pmExit = (void (*)(int))(uintptr_t)(base + t.pmOutOff);
+    nvrm_use_layout(t);
     gNvrmBase = base;
+    {
+        /* Which OBJGPU layout the matched table carries — the difference that made old drivers bind but
+         * read zeros. Kept in the discovery line so a bug report shows it without extra sysctls. */
+        size_t used = strlen(nvgpudiscover);
+        snprintf(nvgpudiscover + used, sizeof(nvgpudiscover) - used, " off=0x%x", (unsigned)gOffClient);
+    }
     if (gNvrmScanBase) {
         /* Both ways found an address: the scan is only a cross-check when the driver still publishes one. */
         size_t used = strlen(nvgpudiscover);
@@ -445,6 +497,7 @@ static void nvrm_apply_table_forced(UInt64 anchor, const NvrmTable &t)
     gApi.unlock = (void (*)(void))(uintptr_t)(base + t.unlockOff);
     gApi.pmEnter = (int (*)(void))(uintptr_t)(base + t.pmInOff);
     gApi.pmExit = (void (*)(int))(uintptr_t)(base + t.pmOutOff);
+    nvrm_use_layout(t);
     gNvrmBase = base;
     nvgpuforced = 1;
 }
@@ -596,6 +649,139 @@ static UInt64 nvrm_anchor_for(const NvrmTable &t)
     return gNvrmBaseKnown ? gNvrmBase + t.anchorOff : gNvrmAnchor;
 }
 
+/* ---- binding from the driver on disk (any driver build) -------------------------------------------- */
+
+struct NvrtFile { vnode_t vp; vfs_context_t ctx; };
+
+static bool nvrt_kread(void *c, UInt64 off, void *buf, size_t len)
+{
+    NvrtFile *f = (NvrtFile *)c;
+    return FileIO::readFileData(buf, (off_t)off, len, f->vp, f->ctx) == 0;
+}
+static void *nvrt_kalloc(size_t len) { return IOMalloc(len); }
+static void nvrt_kfree(void *p, size_t len) { IOFree(p, len); }
+
+static bool gRuntimeTried;
+static unsigned gRuntimeOpenTries;
+static char gRuntimeWhy[128];
+static char gRuntimePath[256];
+
+static bool nvrm_runtime_install(NvrmRuntime *rt);
+
+/* 1 bound, 0 opened but refused (gRuntimeWhy says why), -1 could not open (errno in *err). */
+static int nvrm_bind_runtime_from(const char *path, int *err)
+{
+    NvrtFile f = { nullptr, vfs_context_create(nullptr) };
+    if (!f.ctx) {
+        *err = ENOMEM;
+        return -1;
+    }
+    *err = vnode_lookup(path, 0, &f.vp, f.ctx);
+    if (*err) {
+        vfs_context_rele(f.ctx);
+        return -1;
+    }
+    NvrmRuntime *rt = (NvrmRuntime *)IOMalloc(sizeof(NvrmRuntime));
+    bool ok = rt && nvrm_runtime_resolve(nvrt_kread, &f, nvrt_kalloc, nvrt_kfree, rt);
+    vnode_put(f.vp);
+    vfs_context_rele(f.ctx);
+    if (!ok)
+        snprintf(gRuntimeWhy, sizeof gRuntimeWhy, "%s", rt ? rt->why : "out of memory");
+    else
+        ok = nvrm_runtime_install(rt);
+    if (rt)
+        IOFree(rt, sizeof(NvrmRuntime));
+    if (ok)
+        snprintf(gRuntimePath, sizeof gRuntimePath, "%s", path);
+    return ok ? 1 : 0;
+}
+
+/* Read NVRM's symbol table from disk, then install the result only if the first bytes of every function
+ * the file names, and every instruction a field offset came from, are the bytes loaded at base + offset.
+ * A driver replaced on disk but not yet reloaded fails that check, so nothing is ever called or read on the
+ * strength of the file alone. Each candidate path is tried in turn; a stale copy at one of them is refused
+ * by that check and the next one gets its chance. */
+static bool nvrm_bind_runtime(void)
+{
+    if (gRuntimeTried)
+        return false;
+    if (!gNvrmAnchor && !gNvrmBaseKnown)
+        return false;
+
+    const char *one[1] = { gNvrmPathArg };
+    const char *const *paths = gNvrmPathArg[0] ? one : kNvrmDriverPaths;
+    const unsigned n = gNvrmPathArg[0] ? 1u : (unsigned)(sizeof kNvrmDriverPaths / sizeof kNvrmDriverPaths[0]);
+    bool opened = false;
+    int lastErr = 0;
+    for (unsigned i = 0; i < n; i++) {
+        int err = 0;
+        int r = nvrm_bind_runtime_from(paths[i], &err);
+        if (r == 1) {
+            gRuntimeTried = true;
+            return true;
+        }
+        if (r == 0)
+            opened = true;
+        else
+            lastErr = err;
+    }
+    if (opened) {
+        gRuntimeTried = true;
+        return false;
+    }
+    /* The root volume may not be ready yet on an early tick: try again for about a minute. */
+    snprintf(gRuntimeWhy, sizeof gRuntimeWhy, "cannot open the driver file%s (%d)",
+             gNvrmPathArg[0] ? " given by nvrmpath=" : "", lastErr);
+    if (++gRuntimeOpenTries >= 120)
+        gRuntimeTried = true;
+    return false;
+}
+
+/* Check a resolved layout against the loaded code and, if it is the same driver, install it. */
+static bool nvrm_runtime_install(NvrmRuntime *rt)
+{
+    const UInt64 base = gNvrmBaseKnown ? gNvrmBase : gNvrmAnchor - rt->off[NVRT_ANCHOR];
+    for (unsigned k = 0; k < NVRT_COUNT; k++) {
+        if (!sig_matches(base + rt->off[k], rt->sig[k])) {
+            /* The anchor is checked first: if it differs, the loaded driver is not the file's and no other
+             * address derived from the file is touched. */
+            snprintf(gRuntimeWhy, sizeof gRuntimeWhy, "loaded driver differs from the one on disk (%s); reboot",
+                     kNvrtSymbols[k] + 1);
+            return false;
+        }
+    }
+    /* Matching prologues are not enough: two builds can start their functions identically while OBJGPU's
+     * layout moved. Every field offset was read out of one instruction, so that instruction, displacement
+     * included, must be in the loaded code at the same place. Each site lies inside a function whose start
+     * just matched, before the next symbol, so the read stays inside the loaded image. */
+    for (unsigned k = 0; k < NVRT_SITES; k++) {
+        const NvrtSite &s = rt->site[k];
+        if (!s.len || memcmp((const void *)(uintptr_t)(base + s.off), s.bytes, s.len) != 0) {
+            snprintf(gRuntimeWhy, sizeof gRuntimeWhy,
+                     "loaded driver uses different OBJGPU offsets than the one on disk (+%#llx); reboot",
+                     (unsigned long long)s.off);
+            return false;
+        }
+    }
+
+    gApi.gpu = (void *(*)(unsigned int))(uintptr_t)(base + rt->off[NVRT_GPU]);
+    gApi.createRusd = (int (*)(void *))(uintptr_t)(base + rt->off[NVRT_CREATE]);
+    gApi.linkRusd = (int (*)(void *))(uintptr_t)(base + rt->off[NVRT_LINK]);
+    gApi.lock = (int (*)(unsigned int, unsigned int))(uintptr_t)(base + rt->off[NVRT_LOCK]);
+    gApi.unlock = (void (*)(void))(uintptr_t)(base + rt->off[NVRT_UNLOCK]);
+    gApi.pmEnter = (int (*)(void))(uintptr_t)(base + rt->off[NVRT_PMIN]);
+    gApi.pmExit = (void (*)(int))(uintptr_t)(base + rt->off[NVRT_PMOUT]);
+    gOffClient = rt->hClient;
+    gOffSubdevice = rt->hSubdevice;
+    gOffPhysRmapi = rt->physicalRmApi;
+    gOffRmapiControl = rt->rmapiControl;
+    gOffUsdMemdesc = rt->usdMemDesc;
+    gOffUsdMapbuffer = rt->usdMapBuffer;
+    gOffUsdData = rt->usdData;
+    gNvrmBase = base;
+    return true;
+}
+
 static bool nvrm_bind(void)
 {
     if (!nvrm_locate_driver())
@@ -604,6 +790,7 @@ static bool nvrm_bind(void)
 
     if (nvrm_apply_table(nvrm_anchor_for(kCurrentTable), kCurrentTable)) {
         nvgpulayout = 1;
+        snprintf(nvgpulayoutsrc, sizeof nvgpulayoutsrc, "current:%.8s", NVRM_DRIVER_SHA256);
         SMCNVG_LOG("bound NVRM %.12s at 0x%llx", NVRM_DRIVER_SHA256, (unsigned long long)gNvrmBase);
         nvsens_state_set("bound NVRM 0x%llx", (unsigned long long)gNvrmBase);
         return true;
@@ -612,14 +799,27 @@ static bool nvrm_bind(void)
         const NvrmLegacyBinding &l = kLegacyBindings[i];
         NvrmTable t = { l.label, l.anchorOff, l.sigAnchor, l.gpuOff, l.sigGpu, l.createOff, l.sigCreate,
                         l.linkOff, l.sigLink, l.lockOff, l.sigLock, l.unlockOff, l.sigUnlock,
-                        l.pmInOff, l.sigPmIn, l.pmOutOff, l.sigPmOut };
+                        l.pmInOff, l.sigPmIn, l.pmOutOff, l.sigPmOut,
+                        l.offClient, l.offSubdevice, l.offPhysRmapi, l.offRmapiControl,
+                        l.offUsdMemdesc, l.offUsdMapbuffer, l.offUsdData };
         if (nvrm_apply_table(nvrm_anchor_for(t), t)) {
             nvgpulayout = 1;
+            snprintf(nvgpulayoutsrc, sizeof nvgpulayoutsrc, "table:%s", l.label);
             SMCNVG_LOG("bound NVRM %s at 0x%llx (legacy table)", l.label, (unsigned long long)gNvrmBase);
             nvsens_state_set("bound NVRM %s 0x%llx", l.label, (unsigned long long)gNvrmBase);
             return true;
         }
     }
+    /* A driver no table knows: read its layout off disk (on by default, nvsmcauto=0 disables). */
+    if (gNvrmAuto && nvrm_bind_runtime()) {
+        nvgpulayout = 1;
+        snprintf(nvgpulayoutsrc, sizeof nvgpulayoutsrc, "disk");
+        SMCNVG_LOG("bound NVRM at 0x%llx from %s (layout read from disk)", (unsigned long long)gNvrmBase, gRuntimePath);
+        nvsens_state_set("bound NVRM 0x%llx (layout read from %s)", (unsigned long long)gNvrmBase, gRuntimePath);
+        return true;
+    }
+    if (gNvrmAuto && !gRuntimeTried)
+        return false;   /* driver file not readable yet: retry on the next tick before forcing or giving up */
     if (nvgpufForceArg) {
         /* Pick the table whose anchor still lines up apart from the displacement bytes, so the entry
          * offsets come from the build that is actually installed; fall back to the current table. */
@@ -632,9 +832,12 @@ static bool nvrm_bind(void)
             const NvrmLegacyBinding &l = kLegacyBindings[i];
             NvrmTable t = { l.label, l.anchorOff, l.sigAnchor, l.gpuOff, l.sigGpu, l.createOff, l.sigCreate,
                             l.linkOff, l.sigLink, l.lockOff, l.sigLock, l.unlockOff, l.sigUnlock,
-                            l.pmInOff, l.sigPmIn, l.pmOutOff, l.sigPmOut };
+                            l.pmInOff, l.sigPmIn, l.pmOutOff, l.sigPmOut,
+                            l.offClient, l.offSubdevice, l.offPhysRmapi, l.offRmapiControl,
+                            l.offUsdMemdesc, l.offUsdMapbuffer, l.offUsdData };
             if (!gNvrmBaseKnown && sig_matches_anchor_relaxed(anchor, l.sigAnchor)) {
                 nvrm_apply_table_forced(anchor, t);
+                snprintf(nvgpulayoutsrc, sizeof nvgpulayoutsrc, "forced:%s", l.label);
                 nvsens_state_set("forced binding 0x%llx, table %s (nvsmcforce=1)",
                                  (unsigned long long)gNvrmBase, l.label);
                 used = true;
@@ -642,7 +845,8 @@ static bool nvrm_bind(void)
         }
         if (!used) {
             nvrm_apply_table_forced(nvrm_anchor_for(kCurrentTable), kCurrentTable);
-            nvsens_state_set("forced binding 0x%llx, current table (nvsmcforce=1)",
+            snprintf(nvgpulayoutsrc, sizeof nvgpulayoutsrc, "forced:current");
+        nvsens_state_set("forced binding 0x%llx, current table (nvsmcforce=1)",
                              (unsigned long long)gNvrmBase);
         }
         nvgpulayout = 1;
@@ -650,8 +854,9 @@ static bool nvrm_bind(void)
                    (unsigned long long)gNvrmBase);
         return true;
     }
-    nvsens_state_set("NVRM at 0x%llx matches none of the %d known builds (nvsmcforce=1 to try anyway)",
-                     (unsigned long long)(anchor - kCurrentTable.anchorOff), kLegacyBindingCount + 1);
+    nvsens_state_set("NVRM at 0x%llx matches none of the %d known builds (nvsmcforce=1 to try anyway)%s",
+                     (unsigned long long)(anchor - kCurrentTable.anchorOff), kLegacyBindingCount + 1,
+                     gNvrmAuto ? "; the driver file could not be used" : "; nvsmcauto=0" );
     return false;
 }
 /* Run one RM operation with the GPU kept awake and the API lock held. */
@@ -683,9 +888,9 @@ static void nvsmc_read_pcie_bus(void *pGpu)
     if (!pGpu)
         return;
     UInt8 *base = (UInt8 *)pGpu;
-    UInt32 hClient = *(volatile UInt32 *)(base + OFF_HINTERNAL_CLIENT);
-    UInt32 hSub = *(volatile UInt32 *)(base + OFF_HINTERNAL_SUBDEVICE);
-    UInt64 control = *(volatile UInt64 *)(base + OFF_RMAPI_CONTROL);
+    UInt32 hClient = *(volatile UInt32 *)(base + gOffClient);
+    UInt32 hSub = *(volatile UInt32 *)(base + gOffSubdevice);
+    UInt64 control = *(volatile UInt64 *)(base + gOffRmapiControl);
     if (!hClient || !hSub || !control)
         return;
     struct BusInfo { UInt32 index, data; };
@@ -697,7 +902,7 @@ static void nvsmc_read_pcie_bus(void *pGpu)
     typedef int (*rm_control_t)(void *, UInt32, UInt32, UInt32, void *, UInt32);
     rm_control_t fn = (rm_control_t)(uintptr_t)control;
     int status = nvsens_rm_call([&] {
-        return fn((void *)(base + OFF_PHYSICAL_RMAPI), hClient, hSub, 0x20801823u, &params, sizeof params);
+        return fn((void *)(base + gOffPhysRmapi), hClient, hSub, 0x20801823u, &params, sizeof params);
     });
     if (status != 0 || params.count < 2 || params.list[1].data == 0)
         return;
@@ -778,7 +983,7 @@ public:
     static bool vsmcNotificationHandler(void *self, void *refCon, IOService *vsmc, IONotifier *notifier);
 private:
     VirtualSMCAPI::Plugin vsmcPlugin {
-        "SMCNvidiaGPU", parseModuleVersion("2.1"), VirtualSMCAPI::Version,
+        "SMCNvidiaGPU", parseModuleVersion("2.6"), VirtualSMCAPI::Version,
     };
     IONotifier *vsmcNotifier {nullptr};
     IOService *fNvrm {nullptr};
@@ -914,7 +1119,9 @@ void SMCNvidiaGPU::registerSysctls()
     sysctl_register_oid(&sysctl__kern_nvgpurombar);
     sysctl_register_oid(&sysctl__kern_nvgpurdrom);
     sysctl_register_oid(&sysctl__kern_nvgpulive);
+    sysctl_register_oid(&sysctl__kern_nvgpucmd);
     sysctl_register_oid(&sysctl__kern_nvgpulayout);
+    sysctl_register_oid(&sysctl__kern_nvgpulayoutsrc);
     sysctl_register_oid(&sysctl__kern_nvgpupoll);
     sysctl_register_oid(&sysctl__kern_nvgpustate);
     sysctl_register_oid(&sysctl__kern_nvgpumodel);
@@ -1028,8 +1235,10 @@ void SMCNvidiaGPU::unregisterSysctls()
     sysctl_unregister_oid(&sysctl__kern_nvgpuvbios_override);
     sysctl_unregister_oid(&sysctl__kern_nvgpurombar);
     sysctl_unregister_oid(&sysctl__kern_nvgpurdrom);
+    sysctl_unregister_oid(&sysctl__kern_nvgpucmd);
     sysctl_unregister_oid(&sysctl__kern_nvgpulive);
     sysctl_unregister_oid(&sysctl__kern_nvgpulayout);
+    sysctl_unregister_oid(&sysctl__kern_nvgpulayoutsrc);
     sysctl_unregister_oid(&sysctl__kern_nvgpupoll);
     sysctl_unregister_oid(&sysctl__kern_nvgpustate);
     sysctl_unregister_oid(&sysctl__kern_nvgpumodel);
@@ -1073,8 +1282,8 @@ bool SMCNvidiaGPU::ensureRusd()
     if (!fGpu)
         return false;
     UInt8 *base = (UInt8 *)fGpu;
-    UInt64 memdesc = *(volatile UInt64 *)(base + OFF_USD_PMEMDESC);
-    UInt64 mapping = *(volatile UInt64 *)(base + OFF_USD_PMAPBUFFER);
+    UInt64 memdesc = *(volatile UInt64 *)(base + gOffUsdMemdesc);
+    UInt64 mapping = *(volatile UInt64 *)(base + gOffUsdMapbuffer);
     if (memdesc != 0) {
         if (mapping == 0)
             return false;       /* the driver is in the middle of allocating it */
@@ -1094,8 +1303,8 @@ bool SMCNvidiaGPU::ensureRusd()
         }
         return false;
     }
-    memdesc = *(volatile UInt64 *)(base + OFF_USD_PMEMDESC);
-    mapping = *(volatile UInt64 *)(base + OFF_USD_PMAPBUFFER);
+    memdesc = *(volatile UInt64 *)(base + gOffUsdMemdesc);
+    mapping = *(volatile UInt64 *)(base + gOffUsdMapbuffer);
     fRusd = (volatile UInt8 *)(uintptr_t)mapping;
     SMCNVG_LOG("RUSD block allocated by the driver (pMemDesc %p, mapping %p)",
                (void *)(uintptr_t)memdesc, (void *)fRusd);
@@ -1108,9 +1317,9 @@ bool SMCNvidiaGPU::requestPoll()
     if (!fGpu || !fRusd)
         return false;
     UInt8 *base = (UInt8 *)fGpu;
-    UInt32 hClient = *(volatile UInt32 *)(base + OFF_HINTERNAL_CLIENT);
-    UInt32 hSubdevice = *(volatile UInt32 *)(base + OFF_HINTERNAL_SUBDEVICE);
-    UInt64 control = *(volatile UInt64 *)(base + OFF_RMAPI_CONTROL);
+    UInt32 hClient = *(volatile UInt32 *)(base + gOffClient);
+    UInt32 hSubdevice = *(volatile UInt32 *)(base + gOffSubdevice);
+    UInt64 control = *(volatile UInt64 *)(base + gOffRmapiControl);
     if (!hClient || !hSubdevice || !control)
         return false;
 
@@ -1125,7 +1334,7 @@ bool SMCNvidiaGPU::requestPoll()
     rm_control_t fn = (rm_control_t)(uintptr_t)control;
 
     int status = nvsens_rm_call([&] {
-        return fn((void *)(base + OFF_PHYSICAL_RMAPI), hClient, hSubdevice,
+        return fn((void *)(base + gOffPhysRmapi), hClient, hSubdevice,
                   NV2080_CTRL_CMD_INTERNAL_SET_DATA_POLL, &params, sizeof(params));
     });
     if (status != 0 && params.polledDataMask != kFallbackMask) {
@@ -1133,7 +1342,7 @@ bool SMCNvidiaGPU::requestPoll()
                    (unsigned long long)params.polledDataMask, status);
         params.polledDataMask = kFallbackMask;
         status = nvsens_rm_call([&] {
-            return fn((void *)(base + OFF_PHYSICAL_RMAPI), hClient, hSubdevice,
+            return fn((void *)(base + gOffPhysRmapi), hClient, hSubdevice,
                       NV2080_CTRL_CMD_INTERNAL_SET_DATA_POLL, &params, sizeof(params));
         });
     }
@@ -1175,9 +1384,9 @@ static UtilParams gUtilParams;
 static bool nvsmc_rm_call_gpu(void *pGpu, UInt32 cmd, void *params, UInt32 size, int *statusOut)
 {
     UInt8 *base = (UInt8 *)pGpu;
-    UInt32 hClient = *(volatile UInt32 *)(base + OFF_HINTERNAL_CLIENT);
-    UInt32 hSubdevice = *(volatile UInt32 *)(base + OFF_HINTERNAL_SUBDEVICE);
-    UInt64 control = *(volatile UInt64 *)(base + OFF_RMAPI_CONTROL);
+    UInt32 hClient = *(volatile UInt32 *)(base + gOffClient);
+    UInt32 hSubdevice = *(volatile UInt32 *)(base + gOffSubdevice);
+    UInt64 control = *(volatile UInt64 *)(base + gOffRmapiControl);
     if (!hClient || !hSubdevice || !control) {
         if (statusOut) *statusOut = -1;
         return false;
@@ -1185,7 +1394,7 @@ static bool nvsmc_rm_call_gpu(void *pGpu, UInt32 cmd, void *params, UInt32 size,
     typedef int (*rm_control_t)(void *pRmApi, UInt32 hClient, UInt32 hObject, UInt32 cmd, void *pParams, UInt32 size);
     rm_control_t fn = (rm_control_t)(uintptr_t)control;
     int status = nvsens_rm_call([&] {
-        return fn((void *)(base + OFF_PHYSICAL_RMAPI), hClient, hSubdevice, cmd, params, size);
+        return fn((void *)(base + gOffPhysRmapi), hClient, hSubdevice, cmd, params, size);
     });
     if (statusOut) *statusOut = status;
     return status == 0;
@@ -2070,8 +2279,14 @@ void SMCNvidiaGPU::tick()
             nvsmc_pci_link_from_registry();
     }
 
-    /* RM-side sensors: temperature and utilisation every 500 ms, clocks and VRAM every second. */
-    if (fGpu && nvgpulayout) {
+    /* RUSD-side memory counters ride on the shared memory, independent of RM control commands. */
+    if (fGpu && nvgpulayout && (fTicks % 2) == 0)
+        nvsmc_rusd_mem(fRusd);
+
+    /* RM-side sensors: temperature and utilisation every 500 ms, clocks and P-State every second.
+       kern.nvgpucmd=0 keeps them off entirely for drivers whose RM RPC path misbehaves; the
+       remaining readings (temperature, power, fans, VRAM, PCIe) come from RUSD. */
+    if (fGpu && nvgpulayout && nvgpucmd) {
         if ((fTicks % 2) == 0) {
             int status = 0;
             int t = nvsmc_rm_temperature(fGpu, &status);
@@ -2082,10 +2297,10 @@ void SMCNvidiaGPU::tick()
             nvsmc_rm_clocks(fGpu);
             nvsmc_rm_pstate(fGpu);
         }
-        if ((fTicks % 2) == 0)
-            nvsmc_rusd_mem(fRusd);
         if (nvgpupoll && (fTicks % 10) == 3)
             nvsmc_rm_thermal_probe(fGpu);
+    } else if (!nvgpucmd && nvgpurusdtemps[0] > 0) {
+        nvgputemp = nvgpurusdtemps[0];
     }
 
     SMCNVG_DBG("tick %u temp %d power %d inst %d tgp %d fan %d/%d util %d pstate %d live %d",
@@ -2137,6 +2352,23 @@ bool SMCNvidiaGPU::start(IOService *provider)
     if (PE_parse_boot_argn("nvsmcforce", &forced, sizeof(forced)) && forced != 0) {
         nvgpufForceArg = forced;
         SMCNVG_LOG("nvsmcforce=%d boot argument: will bind even without a signature match", forced);
+    }
+    int autoBind = 1;
+    if (PE_parse_boot_argn("nvsmcauto", &autoBind, sizeof(autoBind))) {
+        gNvrmAuto = autoBind != 0;
+        SMCNVG_LOG("nvsmcauto=%d boot argument: %s", autoBind,
+                   gNvrmAuto ? "unknown driver builds are decoded from disk"
+                             : "built-in tables only");
+    } else {
+        SMCNVG_LOG("nvsmcauto: on by default (nvsmcauto=0 to turn it off)");
+    }
+    if (PE_parse_boot_argn("nvrmpath", gNvrmPathArg, sizeof(gNvrmPathArg))) {
+        if (gNvrmPathArg[0] != '/') {
+            SMCNVG_LOG("nvrmpath= must be an absolute path; ignored");
+            gNvrmPathArg[0] = 0;
+        } else {
+            SMCNVG_LOG("nvrmpath=%s boot argument: reading the driver layout from there", gNvrmPathArg);
+        }
     }
     if (PE_parse_boot_argn("nvsensoff", &off, sizeof(off)) && off != 0) {
         SMCNVG_LOG("nvsensoff=%d boot argument: staying out of the way", off);

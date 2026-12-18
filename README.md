@@ -35,7 +35,7 @@ RUSD 是 GSP 固件维护的共享内存，只有驱动能创建，kext 借驱�
 菜单栏分两行显示温度、利用率、显存、频率与功耗；左键看读数（含占用最高的进程），右键是复制、刷新、
 开机自启动、菜单栏显示内容、语言等操作。
 
-![菜单栏程序](screenshots/menu-cn-1.9.png)
+![菜单栏程序](screenshots/menu-cn-2.6.png)
 
 ![菜单栏](screenshots/menubar.png) ![菜单栏风扇](screenshots/menubar-fans.png)
 
@@ -44,15 +44,44 @@ RUSD 是 GSP 固件维护的共享内存，只有驱动能创建，kext 借驱�
 - 风扇转子按控制器数量绘制、按真实转速旋转，**默认关闭**（右键 → 菜单栏显示 → 风扇 打开）；
 - 同一控制器下并联的风扇共用一条读数，停转的那一路仍占一行并标注「停转」；
 - 显卡不报风扇的笔记本改读系统 SMC 风扇，台式卡永不回退；
-- 表头下面单列一行 **Metal 支持**（如 `Metal 4`），取自系统的 Metal 设备信息；
+- 表头下面单列一行 **Metal 支持**（如 `Metal 4`），取自系统的 Metal 设备信息；下一行是 **CUDA**，
+  显示系统信息里的 CUDA 版本（如 `12.9（兼容接口）`），点开是子菜单：设备名、后端、计算能力、
+  SM 数、CUDA 核心、显存总量、每块线程、Warp、共享内存、ECC；没装 CUDA 时这一行和子菜单一起隐藏；
 - 温度跟随系统设置（系统设置 → 通用 → 语言与地区 → 温度），摄氏/华氏自动切换；
+- 多卡时 CUDA 子菜单按 `GPU 0` / `GPU 1` 分块显示（目前只在本机单卡上验证过）；温度、功耗、
+  风扇、显存、频率这些**传感器行仍只描述 kext 绑定的那一块卡**，多卡要等 kext 侧按 GPU 分别建
+  RUSD 之后才能补上；
 - `引擎` 一行给出 FB / 编 / 解 / JPG / OFA 五路利用率；功率上限被驱动钳制时显示「生效 ← 请求」，
   笔记本上开驱动的功耗预算（`nvrmtgp=1`）后还会多一行「电源预算」。
 
+### 菜单栏里的其他工具与权限弹窗
+
+- **Face Unlock**：用摄像头扫脸解锁锁屏，并用 `pam_faceauth` 批准 `sudo`。人脸识别在 `facecore/`
+  里用 Rust + ONNX Runtime 在本机 CPU 上跑，特征和登录密码加密保存；细节见 [FACEUNLOCK.md](FACEUNLOCK.md)。
+- **TCC 权限弹窗**：app 监听 `tccd` 对相机 / 麦克风的拒绝日志，弹出一个和 macOS 原生提示一致的
+  **Liquid Glass** 窗口（`NSGlassEffectView`；macOS 26 以下回退到 `NSVisualEffectView`）。点 **Allow**
+  会用 `TCCAccessSetForBundle` 写入授权，关闭并自动重新打开请求权限的 app；点 **Don’t Allow** 会写入
+  拒绝记录，并把这次请求记在 `UserDefaults` 的 `TCCDeniedRequests` 里，之后不再重复弹窗。
+- **仪表盘与桌面小组件**：Liquid Glass 面板显示 GPU / CPU 曲线、进程、风扇、内存、磁盘、网络和电池
+  （`Dashboard.swift`）；桌面小组件把读数贴在桌面上（`DesktopWidget.swift`）。
+- **清理与隐私工具**：缓存 / 日志清理、废纸篓、卸载应用、选择文件粉碎、刷新 DNS 等
+  （`Cleaner.swift`、`CleanMenu.swift`）。
+- **鼠标宏与输入**：录制鼠标宏并映射到侧键或操作，支持平滑滚动、按应用切换输入法规则和鼠标电量
+  （`InputCore.swift`、`syscore/inputcore.rs`）。
+- **其他**：按需把 NTFS 卷挂载为可写（`NTFS.swift`，需要 ntfs-3g + fuse-t）、MysticLight 键盘 RGB
+  （`MysticLight.swift`，只写 RAM）、人脸扫描时的刘海 HUD（`NotchOverlay.swift`），以及 CPU / 系统
+  统计（`CPUStatus.swift`、`SystemStats.swift`、`syscore/`）。
+
 ## 环境
 
-RTX 5080（GB203），macOS 26.7.1，[NullMoth 驱动](https://github.com/nullmoth/nvidia-macos-driver) 3.0（NVIDIA 620.70.06），
-以及 [GeekAudio 2.8.1 rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)（含 #479 遥测）。
+RTX 5080（GB203），macOS 26.7.1。上游驱动是 [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)，
+fork 链为 nullmoth → [HighDelay](https://github.com/HighDelay/nvidia-macos-driver) →
+[GeekAudio](https://github.com/GeekAudio/nvidia-macos-driver)。
+
+实测过：上游 3.1（NVIDIA 620.70.06）；HighDelay 与 GeekAudio 同步的
+3.0.4 – 3.0.5 与 3.2 nvk 构建（多个，两个仓库版本对齐）；以及早期 GeekAudio 的
+[2.8.1 rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)（含 #479 遥测）。
+每个构建都逐字节核对签名后单独加表。
 
 ## 兼容性
 
@@ -62,28 +91,16 @@ macOS 27 尚未支持：只在 macOS 15 / 26 上验证过，升级到 27 后 kex
 
 | 驱动版本 | 状态 | 绑定表 |
 |---|---|---|
-| 2.5.4 | ✅ | — |
-| 2.6.0 | 未测试 | — |
-| 2.6.1 | 未测试 | — |
-| 2.6.2 | ✅ | 2.6.2 |
-| 2.6.3 | ✅ | 2.6.3 |
-| 2.6.4 | ✅ | 2.6.4 |
-| 2.6.5 | 未测试 | — |
-| 2.6.6 | ✅ | 2.6.6 |
-| 2.7.0 | 未测试 | — |
-| 2.7.1 | ✅ | 2.7.1 |
-| 2.7.2 | ✅ | 2.7.2 |
-| 2.8 / 2.8.1（官方） | ✅ | 2.8 |
-| 2.8.1（GeekAudio rc3） | ✅ | 2.8.1 |
-| 2.9 | ✅ | 2.9 |
-| 3.0 | ✅ | 3.0 |
+| 2.5.4 – 3.2 | ✅ | 内置 16 张，按二进制自动匹配 |
+| 其他版本 | 自适应 | 没有表时读盘解析（默认开启），读不出就拒绝绑定 |
 
-**✅** = 实测能用；**未测试** = 升级时跳过、未实测。
+这一段覆盖了上游的 2.6.x / 2.7.x / 2.8 / 2.8.1 / 2.9 / 3.0 / 3.1 / 3.2，以及 fork 链上的
+HighDelay 与 GeekAudio 同步的 3.0.4 – 3.0.5、3.2 nvk 构建、早期 GeekAudio 2.8.1 rc3（#479 遥测、重新链接过）——
+它们各自有独立的表，装哪一版都会自动认。
 
-上游 2.8.1 与 2.8 的代码布局完全一致（入口签名逐字节相同），所以共用 2.8 的绑定表。
+上游 2.8.1 与 2.8 的代码布局完全一致（入口签名逐字节相同），共用同一张表；
 [GeekAudio v2.8.1-geekaudio.1-rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)
-叠加了 #479 遥测并重新链接过（入口整体移到 `0x2b6180` 一带），因此单独一张表。装哪一版都能自动匹配，
-不匹配时只会拒绝绑定、不会乱调。
+叠加了 #479 遥测并重新链接，单独一张表。不匹配时只会拒绝绑定、不会乱调。
 
 驱动 **2.7.2 起** 出于安全考虑不再把内核地址写成 `phys-for-va` 属性（任何程序都能读到）。本 kext **1.8 起**
 改用驱动留给内核客户端的 `nvDisplayPointers` 平台函数取地址，并保留两条兜底路径；1.7 及更早的 kext
@@ -133,9 +150,16 @@ sudo shutdown -r now
 
 卸载：`sudo ./install.sh --uninstall`。若装完无法开机，在 boot-args 加 `nvsensoff=1`。
 
-驱动更新会改变内核偏移，需要按本机 NVRM 重新生成绑定表并重装。kext 内置多个驱动版本的绑定表，
-所以旧版本驱动仍然可用；如果某个版本没有对应的表，可以用启动参数 `nvsmcforce=1` 强制绑定
-（跳过签名校验，地址不匹配时可能导致内核崩溃，仅在拿不到传感器时临时尝试）。编译依赖 VirtualSMC 与 Lilu 的源码：
+驱动更新会改变内核偏移。kext 内置 2.5.4 – 3.1 各版本的绑定表，命中表就直接用；遇到没有表的版本，
+默认会从磁盘读驱动、现场解析布局（见下面的 `nvsmcauto`），多数情况下升级驱动后不用重编、也不用换 kext。
+只有内置表和读盘都解析不出时，才需要按本机 NVRM 重新生成绑定表：
+
+```bash
+NVRM=/Library/Extensions/NVRM.kext/Contents/MacOS/NVRM ./kext/build.sh
+```
+
+也可以先用 `nvsmcforce=1` 临时强制绑定（跳过签名校验，地址不匹配时可能导致内核崩溃，仅作应急）。
+编译整体依赖 VirtualSMC 与 Lilu 的源码：
 
 ```bash
 VSMCDIR=/path/to/VirtualSMC LILUDIR=/path/to/Lilu/Lilu kext/build.sh              # 正式版
@@ -148,6 +172,12 @@ MODE=debug VSMCDIR=/path/to/VirtualSMC LILUDIR=/path/to/Lilu/Lilu kext/build.sh 
 
 - `nvsmcforce=1`：驱动更新后没有匹配的签名也强制绑定，跳过入口校验、按锚点选最接近的一套表；
   地址不对可能导致内核崩溃，仅在读不到传感器时临时用。
+- `nvsmcauto=0`：关闭「读盘自动解析」，只用内置表。该功能默认开启：驱动版本没有内置表时，开机从
+  `/Library/Extensions/NVRM.kext`（其次 `/System/Library/Extensions/NVRM.kext`）读它的符号表和 `OBJGPU`
+  字段偏移；只有每个函数开头、以及每条取偏移的指令都与内存中实际加载的代码一致时才绑定。内置表始终优先，
+  读盘只在没有表匹配时发生。
+- `nvrmpath=/绝对路径/NVRM`：配合读盘自动解析（默认开启）。驱动不在上面两个位置（例如 OpenCore 从 EFI 注入）时，
+  把同一个 `NVRM` 二进制复制到系统盘再指向它；文件与实际加载的驱动不一致时不会绑定。
 - `nvsensoff=1`：让 kext 完全不碰驱动，只加载不读取。
 
 ## 验证
@@ -159,7 +189,8 @@ sysctl kern.nvgpupciegen kern.nvgpupciewidth
 ```
 
 - `kern.nvgpustate` 显示 `waiting for the NVRM service`：驱动没起来；
-- 显示 `does not match`：驱动版本和绑定表不符，重新编译 kext；
+- 显示 `does not match`：先看 `kern.nvgpulayoutsrc` —— 若是 `none`，说明内置表和读盘都没成，
+  可加 `nvrmpath=/路径/NVRM` 指到驱动文件，或用 `nvsmcforce=1` 临时强制绑定；
 - `kern.nvgpurusddump` 可以导出整个 RUSD 块（十六进制），用来排查未解码的字段。
 
 ## 提供给监控工具
@@ -177,6 +208,26 @@ GPU 加速器节点的 `PerformanceStatistics` 里另有 `Core Clock(MHz)`、`Me
 `Device Utilization %`、`Fan Speed(RPM)`、`Fan Speed(%)`、`Total Power(W)`、`vramUsedBytes`
 等 iStat Menus 会读取的键。
 
+### nvidia-smi 兼容命令
+
+菜单栏程序里已经带了 `nvidia-smi`：右键菜单 →「安装 nvidia-smi 命令」即可，
+不用另外下载文件（原生 C 实现，不依赖 Python）。也可以不安装直接用：
+
+```sh
+/Applications/SMCNvidiaGPUStatus.app/Contents/MacOS/SMCNvidiaGPUStatus --nvidia-smi -q
+```
+
+支持 `nvidia-smi`、`-L`、`-q`、`-V`、`--query-gpu=... --format=csv,noheader`、
+`dmon`/`pmon`，数据来自本 kext 的 sysctl（kext 没加载时回退到 NVAccel 的
+`PerformanceStatistics`）。NVK 拿不到的字段（per-process 显存、真实 UUID、MIG、
+Persistence Mode）显示 `N/A`，不编造。
+
+机器上没装 CUDA 时，菜单里的 `CUDA` 行连同子菜单一起隐藏；命令照常工作，只是
+`CUDA Version` 和 `cuda_version` 字段变成 `N/A`。
+
+只要命令、不装 app 的话，源码在 `tools/nvidia-smi/`，`sudo ./install.sh` 会现编译再装到
+`/usr/local/bin/nvidia-smi`。
+
 iStat Menus 的 GPU 面板会把百分比键当成独立记录多显示一条风扇行；它的 CPU 面板风扇读数依赖该键，
 因此保留。频率两行都以显卡名作标题，第一行是核心频率，第二行是显存频率。
 
@@ -188,10 +239,14 @@ iStat Menus 的 GPU 面板会把百分比键当成独立记录多显示一条风
 | `kern.nvgvramused` `nvgvramtotal` | 显存已用 / 总量（MB） |
 | `kern.nvggpcclk` `nvgdramclk` `nvgpstate` | 核心频率、显存频率、P-State |
 | `kern.nvgutilfb` `nvgutilenc` `nvgutildec` | 显存带宽 / 编码 / 解码利用率 |
+| `kern.nvgutiljpg` `nvgutilofa` | JPEG / 光流引擎利用率 |
+| `kern.nvgpufanraw` `nvgpufancount` | 16 个风扇槽的原始转速、控制器数量 |
 | `kern.nvgpuprocpid0..4` `nvgpuprocutil0..4` `nvgpuprocraw0..4` | 占用最高的几个进程（PID、整数百分比、×100 原始值） |
 | `kern.nvgpuvramtemp` | 显存温度（°C，显卡不上报时为 0） |
 | `kern.nvgputhermstat` `nvgputhermcount` `nvgputhermraw` | 驱动侧热传感器探测结果 |
 | `kern.nvgpudiscover` | 驱动的定位方式（`via=property/platform`、扫描结果、是否一致） |
+| `kern.nvgpulayoutsrc` | 当前布局从哪来：`current:<sha8>`、`table:<版本>`、`disk`、`forced:<版本>` |
+| `kern.nvgpucmd` | 1 = 照旧发 RM 控制命令；0 = 只用 RUSD 共享内存（可写，排查用） |
 
 `nvgputhermstat` 为 1 表示驱动接受了热传感器查询，`nvgputhermcount` 是传感器数量（本机 GB203 为 1，只有 GPU 温度）。
 
@@ -213,6 +268,8 @@ MIT，见 [LICENSE](LICENSE)。RUSD 结构体与 PCIe 位域布局取自
   绑定表的偏移与机器码签名都从它提取；
 - [iStat Menus](https://bjango.com/mac/istatmenus/)：监控端的接入目标，键名与显示规则都是以它的行为为准
   一点点对出来的。
+- [Druboo666](https://github.com/Druboo666/SMCNvidiaGPU)：`nvsmcauto` 的运行时解析器（`kext/nvrm_runtime.h`）
+  与 `tools/test` 来自他的实现，本仓库只加了开关与文档。
 
 特别感谢 [Cheng-02](https://github.com/Cheng-02)：驱动 2.8 的绑定表由他提交（PR #1），
 在本机上逐字节核对后并入回退表。

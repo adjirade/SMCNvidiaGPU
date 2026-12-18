@@ -1,0 +1,26 @@
+[package]
+name = "facecore"
+version = "0.1.0"
+edition = "2021"
+description = "Face detection, alignment and ArcFace embeddings for the SMCNvidiaGPUStatus face unlock"
+
+[lib]
+name = "facecore"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "facecore-cli"
+path = "src/main.rs"
+
+[dependencies]
+# `load-dynamic`: Microsoft stopped shipping Intel macOS builds after 1.22, so the dylib is vendored in
+# vendor/onnxruntime and loaded at run time (ORT_DYLIB_PATH). No link-time download is possible here.
+ort = { version = "=2.0.0-rc.10", features = ["load-dynamic"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+anyhow = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

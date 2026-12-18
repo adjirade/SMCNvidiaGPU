@@ -23,13 +23,19 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.1</string>
+	<string>2.22</string>
 	<key>CFBundleVersion</key>
-	<string>2.1</string>
+	<string>2.22</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>12.0</string>
+	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Face unlock uses the camera to enroll your face and to unlock the screen. Frames are processed on this Mac only.</string>
+	<key>NSInputMonitoringUsageDescription</key>
+	<string>Input monitoring lets the app record mouse buttons for macros while its own window is not in front.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Used only by actions and shortcuts you configure yourself (for example Mission Control or AppleScript actions).</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

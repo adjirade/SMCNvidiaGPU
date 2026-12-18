@@ -11,8 +11,12 @@ Scripts and other tools can read the sysctls directly (none of this goes into SM
 | `kern.nvgvramused` `nvgvramtotal` | VRAM used / total (MB) |
 | `kern.nvggpcclk` `nvgdramclk` `nvgpstate` | core clock, memory clock, p-state |
 | `kern.nvgutilfb` `nvgutilenc` `nvgutildec` | memory-bandwidth / encoder / decoder utilisation |
+| `kern.nvgutiljpg` `nvgutilofa` | JPEG / optical-flow engine utilisation |
+| `kern.nvgpufanraw` `nvgpufancount` | raw RPM of the 16 fan slots, number of controllers |
 | `kern.nvgpuprocpid0..4` `nvgpuprocutil0..4` `nvgpuprocraw0..4` | busiest GPU processes (pid, integer %, raw ×100) |
 | `kern.nvgpudiscover` | how the driver was located (`via=property/platform`, scan result, agreement) |
+| `kern.nvgpulayoutsrc` | where the layout came from: `current:<sha8>`, `table:<version>`, `disk`, `forced:<version>` |
+| `kern.nvgpucmd` | 1 = issue RM control commands; 0 = RUSD only (writable, for diagnosis) |
 | `kern.nvgpuvramtemp` | VRAM temperature in °C (0 when the card reports none) |
 | `kern.nvgputhermstat` `nvgputhermcount` `nvgputhermraw` | driver-side thermal sensor probe |
 
@@ -53,7 +57,7 @@ The menu bar shows temperature, utilization and VRAM on one line and clocks and 
 shows readings (including the busiest GPU processes), right click holds copy, refresh, start at login, menu bar
 contents and language.
 
-![Menu bar app](screenshots/menu-en-1.9.png)
+![Menu bar app](screenshots/menu-en-2.6.png)
 
 ![Menu bar](screenshots/menubar.png) ![Menu bar fans](screenshots/menubar-fans.png)
 
@@ -64,16 +68,52 @@ contents and language.
 - Fans wired in parallel share one reading; a stopped controller keeps its row, marked "stopped";
 - Laptops whose card reports no fan fall back to the system SMC fans; desktop cards never do;
 - A separate **Metal support** row under the header shows the Metal device version (e.g. `Metal 4`);
+- The next row, **CUDA**, shows the version System Information reports (e.g. `12.9 (compatibility
+  interface)`) and opens a submenu with the device name, backend, compute capability, SM count, CUDA
+  cores, memory, block limits, warp size, shared memory and ECC; the row and its submenu disappear when no CUDA driver
+  is installed, and with more than one card the submenu gets one block per GPU;
 - Temperatures follow the system setting (System Settings → General → Language & Region → Temperature),
   so Celsius and Fahrenheit switch automatically;
+- With more than one card the CUDA submenu splits into `GPU 0` / `GPU 1` blocks (only ever exercised on
+  a single-card machine so far); the sensor rows (temperature, power, fans, VRAM, clocks) still describe
+  the one GPU the kext bound, and follow multi-GPU once the kext builds a RUSD block per card;
 - The `Engines` row carries all five engines (FB / enc / dec / JPG / OFA); when the driver clamps the power
   limit the row reads `effective ← requested`, and on laptops with the driver's power budget (`nvrmtgp=1`)
   a `Power budget` row says whether it follows the mains or the battery.
 
+### Other app tools and the permission prompt
+
+- **Face Unlock**: unlock the lock screen with the camera and approve `sudo` through `pam_faceauth`.
+  Face detection runs on this Mac's CPU in Rust + ONNX Runtime (`facecore/`); embeddings and the login
+  password are stored encrypted. See [FACEUNLOCK.md](FACEUNLOCK.md).
+- **TCC permission prompt**: the app watches `tccd` logs for camera / microphone denials and shows a
+  prompt that matches the native macOS one, built with **Liquid Glass** (`NSGlassEffectView`, with
+  `NSVisualEffectView` fallback below macOS 26). **Allow** records the grant with
+  `TCCAccessSetForBundle`, quits the requesting app and opens it again; **Don’t Allow** records the
+  denial and remembers the request in `UserDefaults` (`TCCDeniedRequests`) so the same prompt does not
+  come back.
+- **Dashboard and desktop widget**: a Liquid Glass panel with GPU / CPU history, processes, fans, memory,
+  disk, network and battery (`Dashboard.swift`), plus a desktop widget pinned to the wallpaper
+  (`DesktopWidget.swift`).
+- **Cleanup and privacy tools**: cache / log cleaning, Trash, app uninstall, selective file shredding and
+  DNS flush (`Cleaner.swift`, `CleanMenu.swift`).
+- **Mouse macros and input**: record mouse macros and map them to side buttons or actions, plus smooth
+  scrolling, per-app input-source rules and mouse battery (`InputCore.swift`, `syscore/inputcore.rs`).
+- **More**: read-write NTFS on demand (`NTFS.swift`, needs ntfs-3g + fuse-t), MysticLight keyboard RGB
+  (`MysticLight.swift`, RAM only), a notch HUD while a face is scanned (`NotchOverlay.swift`) and
+  CPU / system statistics (`CPUStatus.swift`, `SystemStats.swift`, `syscore/`).
+
 ## Tested on
 
-RTX 5080 (GB203), macOS 26.7.1, [NullMoth driver](https://github.com/nullmoth/nvidia-macos-driver) 3.0 (NVIDIA 620.70.06)
-and [GeekAudio 2.8.1 rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3) (with the #479 telemetry).
+RTX 5080 (GB203), macOS 26.7.1. The driver comes from
+[nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver); the fork chain is
+nullmoth → [HighDelay](https://github.com/HighDelay/nvidia-macos-driver) →
+[GeekAudio](https://github.com/GeekAudio/nvidia-macos-driver).
+
+Tested: upstream 3.1 (NVIDIA 620.70.06); the 3.0.4 – 3.0.5 and 3.2 nvk builds that HighDelay and GeekAudio
+keep in sync (several builds, versions aligned across both repos); and GeekAudio's earlier
+[2.8.1 rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3) (with the #479
+telemetry). Every build had its signatures checked byte-for-byte before getting a table.
 
 ## Compatibility
 
@@ -84,28 +124,17 @@ Driver builds tested on an RTX 5080 (GB203) with the
 
 | Driver | Status | Binding table |
 |---|---|---|
-| 2.5.4 | ✅ | — |
-| 2.6.0 | untested | — |
-| 2.6.1 | untested | — |
-| 2.6.2 | ✅ | 2.6.2 |
-| 2.6.3 | ✅ | 2.6.3 |
-| 2.6.4 | ✅ | 2.6.4 |
-| 2.6.5 | untested | — |
-| 2.6.6 | ✅ | 2.6.6 |
-| 2.7.0 | untested | — |
-| 2.7.1 | ✅ | 2.7.1 |
-| 2.7.2 | ✅ | 2.7.2 |
-| 2.8 / 2.8.1 (upstream) | ✅ | 2.8 |
-| 2.8.1 (GeekAudio rc3) | ✅ | 2.8.1 |
-| 2.9 | ✅ | 2.9 |
-| 3.0 | ✅ | 3.0 |
+| 2.5.4 – 3.2 | ✅ | 16 built in, matched by binary |
+| anything else | automatic | layout read from disk (on by default); refused if it cannot be decoded |
 
-Upstream 2.8.1 keeps the exact code layout of 2.8 (every entry signature is byte-identical), so both use the
-2.8 table. [GeekAudio v2.8.1-geekaudio.1-rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)
-adds the #479 telemetry and is relinked (entries move to the `0x2b6180` area), hence its own table. Either
-build is matched automatically; a build that matches nothing is refused rather than mis-called.
+That range covers upstream 2.6.x / 2.7.x / 2.8 / 2.8.1 / 2.9 / 3.0 / 3.1 / 3.2, plus the 3.0.4 – 3.0.5 and 3.2
+nvk builds that HighDelay and GeekAudio keep in sync and GeekAudio's earlier 2.8.1 rc3 (#479 telemetry, relinked)
+— each has its own table and is matched automatically.
 
-**✅** = actually run on that build; **untested** = skipped while upgrading.
+Upstream 2.8.1 keeps the exact code layout of 2.8 (every entry signature is byte-identical), so both share
+one table. [GeekAudio v2.8.1-geekaudio.1-rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)
+adds the #479 telemetry and is relinked, hence its own table. A build that matches nothing is refused rather
+than mis-called.
 
 Driver **2.7.2 and later** no longer publish the kernel address as a `phys-for-va` property (any process could read it).
 From kext **1.8** on the address comes from the `nvDisplayPointers` platform function the driver offers to
@@ -161,10 +190,17 @@ sudo shutdown -r now
 Uninstall with `sudo ./install.sh --uninstall`. If the machine no longer boots, add `nvsensoff=1` to
 boot-args.
 
-Driver updates change the kernel offsets, so the binding table has to be regenerated from the installed NVRM
-and the kext reinstalled. The kext ships binding tables for several driver builds, so an older driver keeps
-working; when a build has no table yet, the `nvsmcforce=1` boot argument binds anyway, skipping the signature
-check (wrong addresses can panic the kernel, so it is a last resort). Building needs the VirtualSMC and Lilu sources:
+Driver updates change the kernel offsets. The kext ships tables for 2.5.4 – 3.1, so a matching build binds
+straight away; a build with no table is decoded from disk at boot (see `nvsmcauto` below), which means a driver
+update usually needs neither a rebuild nor a new kext. Only when both the tables and that disk pass fail do you
+need to regenerate the table from the installed NVRM:
+
+```bash
+NVRM=/Library/Extensions/NVRM.kext/Contents/MacOS/NVRM ./kext/build.sh
+```
+
+`nvsmcforce=1` remains as an emergency fallback: it binds anyway, skipping the signature check (wrong addresses
+can panic the kernel). Building needs the VirtualSMC and Lilu sources:
 
 ```bash
 VSMCDIR=/path/to/VirtualSMC LILUDIR=/path/to/Lilu/Lilu kext/build.sh              # release
@@ -177,6 +213,14 @@ Add these to OpenCore's `boot-args`:
 
 - `nvsmcforce=1`: bind even when no signature matches after a driver update — the entry checks are skipped and
   the closest table is picked by its anchor. Wrong addresses can panic the kernel, so it is a last resort.
+- `nvsmcauto=0`: turn the disk-side auto-detect off and rely on built-in tables only. It is on by default:
+  when no built-in table matches the driver, the kext reads `NVRM`'s symbol table and `OBJGPU` field offsets
+  from `/Library/Extensions/NVRM.kext` (then `/System/Library/Extensions/NVRM.kext`) at boot, and binds only
+  if every function prologue and every instruction a field offset was decoded from still match the loaded
+  code. Built-in tables always win; nothing is read from disk unless no table matches.
+- `nvrmpath=/absolute/path/NVRM`: use with the disk-side auto-detect (on by default) when the driver lives elsewhere (for example an
+  EFI-injected copy): put the same `NVRM` binary on the system volume and point at it. A file that differs
+  from the loaded driver is refused.
 - `nvsensoff=1`: the kext loads but never touches the driver.
 
 ## Verify
@@ -188,10 +232,30 @@ sysctl kern.nvgpupciegen kern.nvgpupciewidth
 ```
 
 - `waiting for the NVRM service` in `kern.nvgpustate`: the driver is not up.
-- `does not match`: the driver version and the binding table disagree, so rebuild the kext.
+- `does not match`: check `kern.nvgpulayoutsrc` first — `none` means neither the tables nor the disk pass
+  worked; point `nvrmpath=/path/to/NVRM` at the driver, or bind with `nvsmcforce=1` for the moment.
 - `kern.nvgpurusddump` dumps the whole RUSD block in hex, which is how undecoded fields are found.
 
 ## What is exposed
+
+### nvidia-smi compatible command
+
+The menu bar app already carries `nvidia-smi`: right-click → "Install nvidia-smi command".
+Nothing else to download (native C, no Python). To use it without installing:
+
+```sh
+/Applications/SMCNvidiaGPUStatus.app/Contents/MacOS/SMCNvidiaGPUStatus --nvidia-smi -q
+```
+
+`nvidia-smi`, `-L`, `-q`, `-V`, `--query-gpu=... --format=csv,noheader`, `dmon` and `pmon` all work,
+sourced from this kext's sysctls (falling back to NVAccel's `PerformanceStatistics`). Fields NVK cannot
+provide (per-process memory, a real UUID, MIG, persistence mode) read `N/A` rather than being invented.
+
+Without a CUDA driver installed, the `CUDA` row and its submenu are hidden entirely; the command still
+works — `CUDA Version` and the `cuda_version` field simply read `N/A`.
+
+If you want only the command, the source lives in `tools/nvidia-smi/`; `sudo ./install.sh` builds and
+installs it to `/usr/local/bin/nvidia-smi`.
 
 SMC keys:
 
@@ -229,6 +293,8 @@ This project builds on other people's work:
   the source of every offset and machine-code signature in the binding table;
 - [iStat Menus](https://bjango.com/mac/istatmenus/), whose keys and display rules defined what this plugin
   had to publish.
+- [Druboo666](https://github.com/Druboo666/SMCNvidiaGPU): the runtime resolver (`kext/nvrm_runtime.h`) and
+  `tools/test` behind `nvsmcauto` come from their implementation; this repository only adds the switch and docs.
 
 Special thanks to [Cheng-02](https://github.com/Cheng-02), who contributed the driver 2.8 binding table
 (PR #1); it was verified byte for byte here and merged into the fallback tables.
