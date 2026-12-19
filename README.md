@@ -61,8 +61,6 @@ The menu bar shows temperature, utilization and VRAM on one line and clocks and 
 shows readings (including the busiest GPU processes), right click holds copy, refresh, start at login, menu bar
 contents and language.
 
-![Menu bar app](screenshots/menu-en-2.6.png)
-
 ![Menu bar](assets/screenshots/bar.png)
 
 ![Dashboard](assets/screenshots/dashboard.png)
