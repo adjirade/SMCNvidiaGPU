@@ -15,6 +15,7 @@
 #
 #     sudo ./install.sh [--esp "/Volumes/NO NAME"] [--no-cleanup]
 #     sudo ./install.sh --uninstall
+#     ./install.sh --help
 set -uo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -32,16 +33,35 @@ ID=org.nullmoth.SMCNvidiaGPU
 ESP=""; DO_CLEANUP=1; UNINSTALL=0
 while [ $# -gt 0 ]; do
     case "$1" in
-        --esp) ESP=${2:-}; shift 2 ;;
+        --esp)
+            [ $# -ge 2 ] || { echo "STOP: --esp needs a mount point"; exit 2; }
+            ESP=$2; shift 2 ;;
         --no-daemon) shift ;;   # kept for compatibility: the daemon no longer exists
         --no-cleanup) DO_CLEANUP=0; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help)
+            cat <<'USAGE'
+Usage: sudo ./install.sh [options]
+
+Options:
+  --esp PATH      OpenCore ESP mount point (default: autodetect the boot disk ESP)
+  --no-cleanup    skip cleanup of the old split installation (/Library/Extensions + AuxKC)
+  --uninstall     remove SMCNvidiaGPU.kext and restore the old NVSMC.kext
+  -h, --help      show this help
+
+Install layout:
+  repository: kext/build/SMCNvidiaGPU.kext
+  release:    SMCNvidiaGPU.kext next to this script
+USAGE
+            exit 0 ;;
         *) echo "STOP: unknown argument $1"; exit 2 ;;
     esac
 done
 
 [ "$(id -u)" = 0 ] || { echo "STOP: run with sudo"; exit 2; }
+if [ -n "$ESP" ] && [ ! -d "$ESP/EFI/OC" ]; then
+    echo "STOP: $ESP has no EFI/OC"; exit 1
+fi
 
 say()  { printf '\n== %s\n' "$*"; }
 note() { printf '   %s\n' "$*"; }
@@ -53,9 +73,11 @@ boot_disk_esp() {
     local store whole
     store=$(diskutil info / 2>/dev/null | awk -F': *' '/APFS Physical Store/{print $2; exit}')
     if [ -n "$store" ]; then
-        whole=${store%s*}           # disk1s5 -> disk1 (remove the "sN" suffix)
+        whole=${store#/dev/}
+        whole=${whole%%s*}           # disk1s5 or disk1s1s1 -> disk1 (keep the whole disk only)
     else
         whole=$(diskutil info / 2>/dev/null | awk -F': *' '/Parent Whole Disk/{print $2; exit}')
+        whole=${whole#/dev/}
     fi
     [ -n "$whole" ] || return 1
     printf '/dev/%ss1\n' "$whole"
@@ -81,7 +103,7 @@ find_esp() {
 }
 
 if ! ESP=$(find_esp); then
-    say "自动找 ESP 失败"
+    say "could not auto-detect the OpenCore ESP"
     for dev in disk1s1 disk0s1 disk2s1; do
         [ -e "/dev/$dev" ] || continue
         mnt="/Volumes/ESP-$dev"
@@ -89,12 +111,12 @@ if ! ESP=$(find_esp); then
         if [ -d "$mnt/EFI/OC" ]; then ESP="$mnt"; break; fi
     done
 fi
-[ -n "${ESP:-}" ] && [ -d "$ESP/EFI/OC" ] || { echo "STOP: 找不到 EFI/OC —— 用 --esp 指定挂载点"; exit 1; }
+[ -n "${ESP:-}" ] && [ -d "$ESP/EFI/OC" ] || { echo "STOP: EFI/OC not found — pass the mount point with --esp"; exit 1; }
 note "ESP: $ESP ($(df "$ESP" 2>/dev/null | tail -1 | awk '{print $1}'))"
 if dev=$(boot_disk_esp); then
     mounted=$(df "$ESP" 2>/dev/null | tail -1 | awk '{print $1}')
     if [ "$mounted" != "$dev" ]; then
-        echo "STOP: $ESP 不是启动盘 $dev 的 ESP；拒绝写入（确认后用 --esp 覆盖）"
+        echo "STOP: $ESP is not the ESP of boot disk $dev; refusing to write (use --esp to override)"
         exit 1
     fi
 fi
@@ -108,16 +130,16 @@ fi
 
 # ---- uninstall -------------------------------------------------------------------------------------
 if [ "$UNINSTALL" = 1 ]; then
-    say "卸载 SMCNvidiaGPU"
+    say "Uninstalling SMCNvidiaGPU"
     if [ -e "$LAUNCHD" ] || [ -e "$HELPER" ]; then
         launchctl bootout system/com.nullmoth.smcnvgpud 2>/dev/null || true
         rm -f "$LAUNCHD" "$HELPER"
-        note "旧的采集 daemon 已清理"
+        note "old collection daemon removed"
     fi
     rm -rf "$ESP/EFI/OC/Kexts/SMCNvidiaGPU.kext"
-    note "kext 已从 ESP 移除"
+    note "kext removed from ESP"
     old=$(ls -dt "$ESP/EFI/OC/Kexts/NVSMC.kext.disabled-"* 2>/dev/null | head -1)
-    [ -n "$old" ] && mv "$old" "$ESP/EFI/OC/Kexts/NVSMC.kext" && note "旧 NVSMC.kext 已恢复"
+    [ -n "$old" ] && mv "$old" "$ESP/EFI/OC/Kexts/NVSMC.kext" && note "old NVSMC.kext restored"
     cfg="$ESP/EFI/OC/config.plist"
     if [ -f "$cfg" ]; then
         cp -p "$cfg" "$cfg.before-uninstall-$(date +%Y%m%d-%H%M%S)"
@@ -131,30 +153,30 @@ before = len(add)
 d.setdefault("Kernel", {})["Add"] = [e for e in add if e.get("BundlePath") != "SMCNvidiaGPU.kext"]
 with open(cfg, "wb") as f:
     plistlib.dump(d, f, sort_keys=False)
-print("   config.plist: 移除 %d 个条目" % (before - len(d["Kernel"]["Add"])))
+print("   config.plist: removed %d entries" % (before - len(d["Kernel"]["Add"])))
 PY
     fi
-    echo; echo "重启后生效。"
+    echo; echo "Reboot to apply."
     exit 0
 fi
 
-[ -d "$KEXT_SRC" ] || { echo "STOP: $KEXT_SRC 不存在 —— 先运行 kext/build.sh"; exit 1; }
-codesign --verify --strict "$KEXT_SRC" || { echo "STOP: kext 签名校验失败"; exit 1; }
+[ -d "$KEXT_SRC" ] || { echo "STOP: $KEXT_SRC not found — run kext/build.sh first"; exit 1; }
+codesign --verify --strict "$KEXT_SRC" || { echo "STOP: kext signature verification failed"; exit 1; }
 
 # ---- 1. OpenCore: kext + config.plist --------------------------------------------------------------
 say "1. OpenCore"
 rm -rf "$ESP/EFI/OC/Kexts/SMCNvidiaGPU.kext"
-ditto "$KEXT_SRC" "$ESP/EFI/OC/Kexts/SMCNvidiaGPU.kext" || { echo "STOP: 拷贝 kext 失败"; exit 1; }
+ditto "$KEXT_SRC" "$ESP/EFI/OC/Kexts/SMCNvidiaGPU.kext" || { echo "STOP: could not copy kext"; exit 1; }
 chmod -R go-w "$ESP/EFI/OC/Kexts/SMCNvidiaGPU.kext" 2>/dev/null
 note "SMCNvidiaGPU.kext -> EFI/OC/Kexts"
 
 if [ -d "$ESP/EFI/OC/Kexts/NVSMC.kext" ]; then
     mv "$ESP/EFI/OC/Kexts/NVSMC.kext" "$ESP/EFI/OC/Kexts/NVSMC.kext.disabled-$(date +%Y%m%d-%H%M%S)"
-    note "旧 NVSMC.kext 已改名为 .disabled-…"
+    note "old NVSMC.kext renamed to .disabled-..."
 fi
 
 cfg="$ESP/EFI/OC/config.plist"
-[ -f "$cfg" ] || { echo "STOP: 没有 $cfg"; exit 1; }
+[ -f "$cfg" ] || { echo "STOP: missing $cfg"; exit 1; }
 cp -p "$cfg" "$cfg.before-smcngpu-$(date +%Y%m%d-%H%M%S)"
 /usr/bin/python3 - "$cfg" <<'PY' || exit 1
 import plistlib, sys
@@ -180,38 +202,39 @@ add.append(entry)
 kernel["Add"] = add
 with open(cfg, "wb") as f:
     plistlib.dump(d, f, sort_keys=False)
-print("   config.plist: Kernel>Add 移除 %s，加入 SMCNvidiaGPU.kext" % (dropped or "无"))
+print("   config.plist: Kernel>Add removed %s, added SMCNvidiaGPU.kext" % (dropped or "none"))
 PY
+plutil -lint "$cfg" >/dev/null || { echo "STOP: config.plist failed plutil -lint after edit"; exit 1; }
 
-# ---- 2. 旧的分体式安装（L/E 的 NVSENS + NVRM 的 plist 补丁）----------------------------------------
+# ---- 2. Old split installation (L/E NVSENS + NVRM plist patch) --------------------------------------
 if [ "$DO_CLEANUP" = 1 ]; then
-    say "2. 清理旧的分体式安装"
+    say "2. Clean up old split installation"
     if [ -d "$EXT/NVSENS.kext" ]; then
         rm -rf "$EXT/NVSENS.kext"
-        note "已删除 /Library/Extensions/NVSENS.kext（代码已并入 SMCNvidiaGPU）"
+        note "removed /Library/Extensions/NVSENS.kext (code is now inside SMCNvidiaGPU)"
     fi
     if [ -f "$EXT/NVRM-Info.plist.before-nvsens" ]; then
         cp -p "$EXT/NVRM-Info.plist.before-nvsens" "$EXT/NVRM.kext/Contents/Info.plist"
         chmod 644 "$EXT/NVRM.kext/Contents/Info.plist"
-        note "已恢复 NVRM 原始 Info.plist（不再需要 OSBundleCompatibleVersion）"
+        note "restored original NVRM Info.plist (OSBundleCompatibleVersion is no longer needed)"
         rm -f "$EXT/NVRM-Info.plist.before-nvsens"
     fi
     if ! codesign --verify --strict "$EXT/NVRM.kext" >/dev/null 2>&1; then
         codesign --force --sign - "$EXT/NVRM.kext" >/dev/null 2>&1 \
-            && note "NVRM.kext 已重新 ad-hoc 签名"
+            && note "NVRM.kext re-signed ad-hoc"
     fi
-    say "2b. 重建 AuxKC"
-    T=$(mktemp -d /var/tmp/smcngpu.XXXX) || { echo "STOP: mktemp 失败"; exit 1; }
+    say "2b. Rebuild AuxKC"
+    T=$(mktemp -d /var/tmp/smcngpu.XXXX) || { echo "STOP: mktemp failed"; exit 1; }
     NEW="$KC.smcngpu-new"; rm -f "$NEW"
     args=(--allow-missing-kdk); [ -f "$KERNEL" ] && args+=(--kernel "$KERNEL")
     if kmutil create -n aux --volume-root / "${args[@]}" -B "$KB" -S "$KS" --repository "$EXT" -A "$NEW" -z \
             >"$T/kmutil.log" 2>&1 && [ -s "$NEW" ]; then
         [ -f "$KC" ] && cp -p "$KC" "$KC.smcngpu-backup"
-        mv -f "$NEW" "$KC" && note "AuxKC 已重建（备份 $KC.smcngpu-backup）"
+        mv -f "$NEW" "$KC" && note "AuxKC rebuilt (backup at $KC.smcngpu-backup)"
     else
         tail -15 "$T/kmutil.log"
         rm -f "$NEW"
-        echo "STOP: AuxKC 重建失败；ESP 已改，但 L/E 清理未完成。修复 kmutil 后重跑，或 --no-cleanup"
+        echo "STOP: AuxKC rebuild failed; the ESP is changed but L/E cleanup is incomplete. Fix kmutil and re-run, or use --no-cleanup"
         exit 1
     fi
     rm -rf "$T"
@@ -219,19 +242,19 @@ fi
 
 # ---- 3. old daemon ---------------------------------------------------------------------------------
 if [ -e "$LAUNCHD" ] || [ -e "$HELPER" ]; then
-    say "3. 清理旧的采集 daemon"
+    say "3. Remove old collection daemon"
     launchctl bootout system/com.nullmoth.smcnvgpud 2>/dev/null || true
     rm -f "$LAUNCHD" "$HELPER"
-    note "kext 现在自己读全部传感器，daemon 不再需要"
+    note "the kext reads all sensors itself; the daemon is no longer needed"
 fi
 
-say "完成"
+say "Done"
 cat <<EOF
-   SMCNvidiaGPU.kext 已进 OpenCore（$ESP/EFI/OC/Kexts）
-   旧 NVSMC.kext 改名为 .disabled-…（可回滚），L/E 里的 NVSENS 已清理
-   采集 daemon 已不再需要（若装过会被移除）
-   重启后验证：
+   SMCNvidiaGPU.kext is in OpenCore ($ESP/EFI/OC/Kexts)
+   Old NVSMC.kext renamed to .disabled-... (rollback copy), L/E NVSENS cleaned up
+   Collection daemon no longer needed (removed if present)
+   Reboot, then verify:
      sysctl kern.nvgpupower kern.nvgpufan kern.nvgpustate
-     $HERE/nvstat/nvstat all       （或 build/nvstat all）
+     $HERE/build/nvstat all
      kmutil showloaded --list-only | grep SMCNvidiaGPU
 EOF
