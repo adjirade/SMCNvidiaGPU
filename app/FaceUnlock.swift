@@ -315,9 +315,9 @@ final class PasswordStore {
 /// The camera feed. Preview draws straight from this layer; the newest frame is kept as BGRA bytes for
 /// the engine.
 final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, ObservableObject {
-    let session = AVCaptureSession()
     let previewLayer = AVCaptureVideoPreviewLayer()
-    private let output = AVCaptureVideoDataOutput()
+    private var session = AVCaptureSession()
+    private var output = AVCaptureVideoDataOutput()
     private let queue = DispatchQueue(label: "face.camera.frames")
     private let processQueue = DispatchQueue(label: "face.camera.process", qos: .userInitiated)
     private let frameLock = NSLock()
@@ -327,16 +327,38 @@ final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
     private var wanted = false
     /* Keep the newest pixel buffer instead of copying 3.6 MB of pixels on every camera frame. */
     private var lastPixel: CVPixelBuffer?
+    /* Uptime of the newest frame; zero means no fresh frame since the last start/restart. */
+    private var lastFrameUptime: TimeInterval = 0
+    private var observers: [NSObjectProtocol] = []
+    private var lastRebuildUptime: TimeInterval = 0
 
     @Published private(set) var authorization = AVCaptureDevice.authorizationStatus(for: .video)
 
     override init() {
         super.init()
-        previewLayer.session = session
         previewLayer.videoGravity = .resizeAspectFill
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-        output.alwaysDiscardsLateVideoFrames = true
-        output.setSampleBufferDelegate(self, queue: queue)
+        previewLayer.session = session
+        prepare(output)
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: nil, queue: nil) { [weak self] note in
+            self?.sessionWasInterrupted(note)
+        })
+        observers.append(center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: nil, queue: nil) { [weak self] note in
+            self?.sessionInterruptionEnded(note)
+        })
+        observers.append(center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: nil, queue: nil) { [weak self] note in
+            self?.sessionRuntimeError(note)
+        })
+    }
+
+    deinit {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private func prepare(_ videoOutput: AVCaptureVideoDataOutput) {
+        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(self, queue: queue)
     }
 
     private func setWanted(_ value: Bool) {
@@ -351,6 +373,21 @@ final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         return wanted
     }
 
+    private func clearFrames() {
+        frameLock.lock()
+        lastPixel = nil
+        lastFrameUptime = 0
+        frameLock.unlock()
+    }
+
+    /// Age of the newest accepted frame, or nil when no frame arrived since start/restart.
+    func frameAge() -> TimeInterval? {
+        frameLock.lock()
+        defer { frameLock.unlock() }
+        guard lastFrameUptime > 0 else { return nil }
+        return max(0, ProcessInfo.processInfo.systemUptime - lastFrameUptime)
+    }
+
     /// Ask for permission (first time) and start the session off the main thread.
     func start() {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
@@ -358,7 +395,7 @@ final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         switch status {
         case .authorized:
             setWanted(true)
-            configureAndRun()
+            queue.async { [weak self] in self?.configureAndRun() }
         case .notDetermined:
             setWanted(true)
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
@@ -367,7 +404,7 @@ final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
                     self?.authorization = AVCaptureDevice.authorizationStatus(for: .video)
                     if granted {
                         /* Only start if start() was not cancelled while the prompt was open. */
-                        if self?.isWanted == true { self?.configureAndRun() }
+                        if self?.isWanted == true { self?.queue.async { self?.configureAndRun() } }
                     } else {
                         self?.setWanted(false)
                     }
@@ -380,50 +417,138 @@ final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
         }
     }
 
-    private func configureAndRun() {
+    /// Tear down the old capture session and build a fresh one. Used after wake, camera errors and
+    /// watchdogs so a session that is "running" but no longer delivers frames cannot block a scan.
+    func restart(reason: String) {
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        guard status == .authorized else {
+            FaceLog.write("camera: restart skipped, authorization \(status.rawValue)")
+            start()
+            return
+        }
+        setWanted(true)
+        clearFrames()
+        FaceLog.write("camera: restart requested (\(reason))")
         queue.async { [weak self] in
             guard let self, self.isWanted else { return }
-            if !self.configured {
-                self.session.beginConfiguration()
-                /* 640x480 is plenty for face detection and much faster on the CPU than 720p. */
-                self.session.sessionPreset = self.session.canSetSessionPreset(.vga640x480) ? .vga640x480 : .high
-                /* The real camera first; OBS virtual camera and iPhone Continuity are not a face. */
-                let devices = AVCaptureDevice.DiscoverySession(
-                    deviceTypes: [.builtInWideAngleCamera, .externalUnknown],
-                    mediaType: .video, position: .unspecified).devices
-                let virtualNames = ["obs", "virtual", "continuity", "iphone"]
-                let real = devices.filter { device in
-                    !virtualNames.contains { device.localizedName.lowercased().contains($0) }
-                }
-                let ordered = real.filter { $0.deviceType == .builtInWideAngleCamera } + real.filter { $0.deviceType != .builtInWideAngleCamera }
-                let device = ordered.first ?? AVCaptureDevice.default(for: .video)
-                guard let device, let input = try? AVCaptureDeviceInput(device: device) else {
-                    self.session.commitConfiguration()
-                    FaceLog.write("camera: no usable device")
-                    return
-                }
-                if self.session.canAddInput(input) { self.session.addInput(input) }
-                if self.session.canAddOutput(self.output) { self.session.addOutput(self.output) }
-                self.session.commitConfiguration()
-                self.configured = true
-                FaceLog.write("camera: configured \(device.localizedName)")
+            self.rebuildAndRun(reason: reason)
+        }
+    }
+
+    private func configureAndRun() {
+        guard isWanted else { return }
+        if !configured {
+            session.beginConfiguration()
+            /* 640x480 is plenty for face detection and much faster on the CPU than 720p. */
+            session.sessionPreset = session.canSetSessionPreset(.vga640x480) ? .vga640x480 : .high
+            /* The real camera first; OBS virtual camera and iPhone Continuity are not a face. */
+            let devices = AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.builtInWideAngleCamera, .externalUnknown],
+                mediaType: .video, position: .unspecified).devices
+            let virtualNames = ["obs", "virtual", "continuity", "iphone"]
+            let real = devices.filter { device in
+                !virtualNames.contains { device.localizedName.lowercased().contains($0) }
             }
-            guard self.isWanted else { return }
-            if !self.session.isRunning {
-                self.session.startRunning()
-                FaceLog.write("camera: session running=\(self.session.isRunning)")
+            let ordered = real.filter { $0.deviceType == .builtInWideAngleCamera } + real.filter { $0.deviceType != .builtInWideAngleCamera }
+            let device = ordered.first ?? AVCaptureDevice.default(for: .video)
+            guard let device, let input = try? AVCaptureDeviceInput(device: device) else {
+                session.commitConfiguration()
+                FaceLog.write("camera: no usable device")
+                return
             }
-            /* stop() may have been called while startRunning() was blocking; turn it off again. */
-            if !self.isWanted && self.session.isRunning { self.session.stopRunning() }
+            guard session.canAddInput(input) else {
+                session.commitConfiguration()
+                FaceLog.write("camera: cannot add input")
+                return
+            }
+            session.addInput(input)
+            guard session.canAddOutput(output) else {
+                session.commitConfiguration()
+                FaceLog.write("camera: cannot add output")
+                return
+            }
+            session.addOutput(output)
+            session.commitConfiguration()
+            configured = true
+            FaceLog.write("camera: configured \(device.localizedName)")
+        }
+        guard isWanted else { return }
+        if !session.isRunning {
+            session.startRunning()
+            FaceLog.write("camera: session running=\(session.isRunning)")
+        }
+        /* stop() may have been called while startRunning() was blocking; turn it off again. */
+        if !isWanted && session.isRunning {
+            session.stopRunning()
+            FaceLog.write("camera: session stopped after cancelled start")
+        }
+    }
+
+    /// Runs on `queue`. The old session is stopped and detached before the new one is configured.
+    private func rebuildAndRun(reason: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lastRebuildUptime = now
+        FaceLog.write("camera: rebuilding session (\(reason))")
+        let oldSession = session
+        let oldOutput = output
+        oldOutput.setSampleBufferDelegate(nil, queue: nil)
+        if oldSession.isRunning { oldSession.stopRunning() }
+        oldSession.beginConfiguration()
+        for input in oldSession.inputs { oldSession.removeInput(input) }
+        for removed in oldSession.outputs { oldSession.removeOutput(removed) }
+        oldSession.commitConfiguration()
+        configured = false
+
+        let freshSession = AVCaptureSession()
+        let freshOutput = AVCaptureVideoDataOutput()
+        prepare(freshOutput)
+        session = freshSession
+        output = freshOutput
+        clearFrames()
+        DispatchQueue.main.async { [weak self] in
+            self?.previewLayer.session = freshSession
+        }
+        guard isWanted else { return }
+        configureAndRun()
+        FaceLog.write("camera: rebuilt running=\(session.isRunning)")
+    }
+
+    private func requestRebuild(reason: String) {
+        /* Called on `queue`; debounce bursts of system notifications. */
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastRebuildUptime >= 1.0 else { return }
+        guard isWanted else { return }
+        rebuildAndRun(reason: reason)
+    }
+
+    private func sessionWasInterrupted(_ note: Notification) {
+        queue.async { [weak self] in
+            guard let self, let session = note.object as? AVCaptureSession, session === self.session else { return }
+            FaceLog.write("camera: session interrupted")
+        }
+    }
+
+    private func sessionInterruptionEnded(_ note: Notification) {
+        queue.async { [weak self] in
+            guard let self, let session = note.object as? AVCaptureSession, session === self.session else { return }
+            FaceLog.write("camera: interruption ended")
+            self.requestRebuild(reason: "interruption ended")
+        }
+    }
+
+    private func sessionRuntimeError(_ note: Notification) {
+        queue.async { [weak self] in
+            guard let self, let session = note.object as? AVCaptureSession, session === self.session else { return }
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            FaceLog.write("camera: runtime error \(error?.localizedDescription ?? "unknown")")
+            self.requestRebuild(reason: "runtime error")
         }
     }
 
     func stop() {
         /* Drop desired + retained frame at once so no multi-megabyte buffer stays alive while idle. */
         setWanted(false)
-        frameLock.lock()
-        lastPixel = nil
-        frameLock.unlock()
+        clearFrames()
         queue.async { [weak self] in
             guard let self else { return }
             if self.session.isRunning {
@@ -441,9 +566,10 @@ final class CameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, 
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        guard isWanted, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard output === self.output, isWanted, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         frameLock.lock()
         lastPixel = pixel
+        lastFrameUptime = ProcessInfo.processInfo.systemUptime
         frameLock.unlock()
     }
 
@@ -1109,11 +1235,25 @@ final class FaceUnlockController: ObservableObject {
     private var lastScanEnd = Date.distantPast
     private var scanDeadline = Date.distantFuture
     private var typedAttempts = 0
+    private var pollStartedAt: Date?
+    private var scanActivity: NSObjectProtocol?
+    private var scanStartedAt = Date.distantPast
+    private var lastCameraRestart = Date.distantPast
+    private var cameraRestarts = 0
+    private var sleeping = false
+    private var displayAsleep = false
+    private var wakeReadyAt = Date.distantPast
+    private var forceCameraRebuild = false
 
     private static let pollInterval = 0.2
     static let maxPolls = 100            // 100 × 0.2 s = 20 s, then the camera goes off and retries later
     private static let pamMaxPolls = 25  // 25 × 0.2 s = 5 s; must stay below the PAM module's socket timeout
     private static let livenessFallbackPolls = 8
+    private static let frameTimeout: TimeInterval = 1.5
+    private static let cameraStartGrace: TimeInterval = 2.5
+    private static let cameraRestartGap: TimeInterval = 2.0
+    private static let wakeDelay: TimeInterval = 1.5
+    private static let maxTypeAttempts = 3
 
     var enabled: Bool {
         get { defaults.bool(forKey: "faceUnlockEnabled") }
@@ -1166,7 +1306,11 @@ final class FaceUnlockController: ObservableObject {
         let center = DistributedNotificationCenter.default()
         center.addObserver(self, selector: #selector(didLock), name: Notification.Name("com.apple.screenIsLocked"), object: nil)
         center.addObserver(self, selector: #selector(didUnlock), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(screensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         FaceAuthServer.shared.start()
         FaceLog.write("controller start: enabled=\(enabled) engine=\(FaceEngineBox.shared.isReady) enrolled=\(FaceStore.shared.enrolledCount) password=\(PasswordStore.shared.hasPassword) trusted=\(AXIsProcessTrusted()) locked=\(isScreenLocked())")
         requestCameraIfNeeded()
@@ -1236,7 +1380,8 @@ final class FaceUnlockController: ObservableObject {
             }
             return
         }
-        if locked && state == .idle && canUnlock && trusted && scanTimer == nil
+        if locked && state == .idle && canUnlock && trusted && scanTimer == nil && !sleeping && !displayAsleep
+            && Date() >= wakeReadyAt
             && Date().timeIntervalSince(lastScanEnd) >= 2.0 {
             beginScan()
         }
@@ -1252,7 +1397,7 @@ final class FaceUnlockController: ObservableObject {
         screenLocked = true
         let trusted = AXIsProcessTrusted()
         FaceLog.write("lock event: enabled=\(enabled) engine=\(FaceEngineBox.shared.isReady) enrolled=\(FaceStore.shared.enrolledCount) password=\(PasswordStore.shared.hasPassword) trusted=\(trusted) camera=\(cameraAuthorized)")
-        guard canUnlock, trusted else { return }
+        guard canUnlock, trusted, !sleeping, !displayAsleep, Date() >= wakeReadyAt else { return }
         if scanTimer == nil { beginScan() }
     }
 
@@ -1278,9 +1423,60 @@ final class FaceUnlockController: ObservableObject {
         if wasBusy { NotchHUDController.shared.hideImmediately() }
     }
 
+    @objc private func willSleep(_ note: Notification) {
+        if !Thread.isMainThread { DispatchQueue.main.async { [weak self] in self?.willSleep(note) }; return }
+        FaceLog.write("sleep event: state=\(state) locked=\(isScreenLocked())")
+        sleeping = true
+        displayAsleep = true
+        finishPAM(false)
+        if state != .idle || scanTimer != nil { stopScan() }
+        state = .idle
+        lastScanEnd = .distantPast
+        NotchHUDController.shared.hideImmediately()
+        forceCameraRebuild = true
+    }
+
     @objc private func didWake(_ note: Notification) {
         if !Thread.isMainThread { DispatchQueue.main.async { [weak self] in self?.didWake(note) }; return }
-        if isScreenLocked() { didLock(note) } else { didUnlock(note) }
+        sleeping = false
+        displayAsleep = false
+        forceCameraRebuild = true
+        wakeReadyAt = Date().addingTimeInterval(Self.wakeDelay)
+        lastScanEnd = .distantPast
+        finishPAM(false)
+        if state != .idle || scanTimer != nil { stopScan() }
+        state = .idle
+        NotchHUDController.shared.hideImmediately()
+        FaceLog.write("wake event: locked=\(isScreenLocked())")
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeDelay) { [weak self] in
+            guard let self, !self.sleeping else { return }
+            self.wakeReadyAt = .distantPast
+            if self.isScreenLocked() { self.didLock(note) } else { self.didUnlock(note) }
+        }
+    }
+
+    @objc private func screensDidSleep(_ note: Notification) {
+        if !Thread.isMainThread { DispatchQueue.main.async { [weak self] in self?.screensDidSleep(note) }; return }
+        FaceLog.write("display sleep event: state=\(state) locked=\(isScreenLocked())")
+        displayAsleep = true
+        if state != .idle || scanTimer != nil {
+            finishPAM(false)
+            stopScan()
+            state = .idle
+            lastScanEnd = .distantPast
+            NotchHUDController.shared.hideImmediately()
+        }
+        forceCameraRebuild = true
+    }
+
+    @objc private func screensDidWake(_ note: Notification) {
+        if !Thread.isMainThread { DispatchQueue.main.async { [weak self] in self?.screensDidWake(note) }; return }
+        FaceLog.write("display wake event: locked=\(isScreenLocked()) state=\(state)")
+        displayAsleep = false
+        forceCameraRebuild = true
+        lastScanEnd = .distantPast
+        guard isScreenLocked(), canUnlock, AXIsProcessTrusted(), !sleeping, Date() >= wakeReadyAt else { return }
+        if scanTimer == nil { didLock(note) }
     }
 
     /// Ask macOS for Accessibility (System Settings → Privacy & Security → Accessibility).
@@ -1297,35 +1493,60 @@ final class FaceUnlockController: ObservableObject {
     }
 
     private func beginScan() {
-        guard scanTimer == nil else { return }
+        guard scanTimer == nil, !sleeping, !displayAsleep, Date() >= wakeReadyAt else { return }
         guard canUnlock, AXIsProcessTrusted() else { return }
         guard cameraIsReady() else { return }
         generation &+= 1
         polling = false
+        pollStartedAt = nil
         hits = 0
         polls = 0
         typedAttempts = 0
+        cameraRestarts = 0
+        lastCameraRestart = .distantPast
         pollLimit = Self.maxPolls
         scanDeadline = Date().addingTimeInterval(20.0)
+        scanStartedAt = Date()
         lastScore = 0
         sc_liveness_reset()
         livenessOK = false
         livenessWaitLogged = false
         state = .scanning
-        FaceLog.write("scan start: threshold \(String(format: "%.2f", threshold))")
+        beginScanActivity()
+        FaceLog.write("scan start: threshold \(String(format: "%.2f", threshold)) rebuild=\(forceCameraRebuild)")
         NotchHUDController.shared.scanning(title: "Unlocking…", detail: "Look at the camera", locked: true)
-        camera.start()
+        if forceCameraRebuild {
+            forceCameraRebuild = false
+            lastCameraRestart = Date()
+            camera.restart(reason: "scan start after wake/display")
+        } else {
+            camera.start()
+        }
         let timer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in self?.poll() }
         RunLoop.main.add(timer, forMode: .common)
         scanTimer = timer
+    }
+
+    private func beginScanActivity() {
+        guard scanActivity == nil else { return }
+        scanActivity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep],
+                                                             reason: "Face unlock scan")
+    }
+
+    private func endScanActivity() {
+        guard let activity = scanActivity else { return }
+        ProcessInfo.processInfo.endActivity(activity)
+        scanActivity = nil
     }
 
     private func stopScan() {
         if scanTimer != nil { FaceLog.write("scan stop") }
         generation &+= 1
         polling = false
+        pollStartedAt = nil
         scanTimer?.invalidate()
         scanTimer = nil
+        endScanActivity()
         camera.stop()
     }
 
@@ -1351,18 +1572,29 @@ final class FaceUnlockController: ObservableObject {
         FaceLog.write("pam: scan start")
         generation &+= 1
         polling = false
+        pollStartedAt = nil
         pamCompletion = completion
         hits = 0
         polls = 0
+        cameraRestarts = 0
+        lastCameraRestart = .distantPast
         pollLimit = Self.pamMaxPolls
         scanDeadline = Date().addingTimeInterval(5.0)
+        scanStartedAt = Date()
         lastScore = 0
         sc_liveness_reset()
         livenessOK = false
         livenessWaitLogged = false
         state = .scanning
+        beginScanActivity()
         NotchHUDController.shared.scanning(title: "Approving sudo", detail: "Look at the camera", locked: false)
-        camera.start()
+        if forceCameraRebuild {
+            forceCameraRebuild = false
+            lastCameraRestart = Date()
+            camera.restart(reason: "pam scan after wake/display")
+        } else {
+            camera.start()
+        }
         let timer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in self?.poll() }
         RunLoop.main.add(timer, forMode: .common)
         scanTimer = timer
@@ -1384,27 +1616,58 @@ final class FaceUnlockController: ObservableObject {
         guard !wasPAM else { return }
         /* Still locked and nobody opened the Mac yet: try again after a short pause. */
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            guard let self, self.screenLocked, self.state == .timedOut, self.canUnlock,
+            guard let self, !self.sleeping, Date() >= self.wakeReadyAt,
+                  self.screenLocked, self.state == .timedOut, self.canUnlock,
                   AXIsProcessTrusted() else { return }
             self.state = .idle
             self.tick()
         }
     }
 
+    /// Restart the camera when it stops producing fresh frames during a scan.
+    private func checkCameraHealth() {
+        let now = Date()
+        let age = camera.frameAge()
+        let stale: Bool
+        if let age {
+            stale = age > Self.frameTimeout
+        } else {
+            stale = now.timeIntervalSince(scanStartedAt) > Self.cameraStartGrace
+        }
+        guard stale, now.timeIntervalSince(lastCameraRestart) >= Self.cameraRestartGap else { return }
+        lastCameraRestart = now
+        cameraRestarts += 1
+        let detail = age.map { String(format: "frame age %.1fs", $0) } ?? "no frame"
+        FaceLog.write("camera watchdog: \(detail), restart #\(cameraRestarts)")
+        camera.restart(reason: "watchdog (\(detail))")
+    }
+
     private func poll() {
         guard state == .scanning, scanTimer != nil else { return }
-        if polling { return }
+        if polling {
+            if let started = pollStartedAt, Date().timeIntervalSince(started) > 3.0 {
+                FaceLog.write("poll watchdog: poll stuck for 3s, resetting")
+                polling = false
+                pollStartedAt = nil
+            } else {
+                return
+            }
+        }
         polls += 1
         if polls > pollLimit || Date() >= scanDeadline {
             FaceLog.write("scan deadline reached (\(polls - 1) polls)")
             scanTimedOut()
             return
         }
+        checkCameraHealth()
         polling = true
+        pollStartedAt = Date()
         let gen = generation
         camera.embedLatest { [weak self] result in
-            guard let self, gen == self.generation, self.state == .scanning else { return }
+            guard let self else { return }
             self.polling = false
+            self.pollStartedAt = nil
+            guard gen == self.generation, self.state == .scanning else { return }
             guard let result else {
                 self.hits = 0
                 self.lastScore = 0
@@ -1465,11 +1728,12 @@ final class FaceUnlockController: ObservableObject {
         typedAttempts += 1
         let attempt = typedAttempts
         let typed = type(password)
-        FaceLog.write("matched: password typed=\(typed), length \(password.count), attempt \(attempt)")
-        guard attempt == 1 else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
-            guard let self, self.state == .unlocked, self.isScreenLocked(), self.typedAttempts == 1 else { return }
-            FaceLog.write("still locked after first password attempt; retrying")
+        FaceLog.write("matched: password typed=\(typed), length \(password.count), attempt \(attempt)/\(Self.maxTypeAttempts)")
+        guard attempt < Self.maxTypeAttempts else { return }
+        let delay: TimeInterval = attempt == 1 ? 1.4 : 2.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.state == .unlocked, self.isScreenLocked(), self.typedAttempts == attempt else { return }
+            FaceLog.write("still locked after attempt \(attempt); retrying")
             self.typePassword()
         }
     }

@@ -1,186 +1,250 @@
+<p align="center">
+  <img src="assets/smcnvidia-icon-256.png" width="140" alt="SMCNvidiaGPU logo">
+</p>
+
 # SMCNvidiaGPU
 
-NVIDIA 显卡的 VirtualSMC 传感器插件。在黑苹果上把温度、功耗、每个风扇的转速、频率、显存和 PCIe
-链路提供给 iStat Menus 等监控工具。
+A VirtualSMC sensor plugin and menu bar app for NVIDIA GPUs on macOS. On a Hackintosh it exposes
+temperature, power draw, per-fan RPM, clocks, VRAM and the PCIe link to iStat Menus and other monitoring
+tools. The bundle app, **SMCNvidiaGPUStatus 2.23**, adds a Live dashboard, Face Unlock, TCC permission
+prompts, cleanup tools, input tools and a desktop widget.
 
-通过 OpenCore 注入（`EFI/OC/Kexts/SMCNvidiaGPU.kext`），不修改 NVIDIA 驱动本身，也不需要任何
-后台进程 —— 全部采集在 kext 内核侧完成。
+Scripts and other tools can read the sysctls directly (none of this goes into SMC, so iStat cannot show it):
 
-English: [README.en.md](README.en.md)
-
-## 数据来源
-
-| 数据 | 来源 |
+| Key | Content |
 |---|---|
-| 温度 | RM `THERMAL_SYSTEM_EXECUTE_V2` |
-| 显存温度 | RUSD `temperatures[MEMORY]`（GB203 上为 GDDR7，约比核心高 15–20 °C） |
-| 核心 / 显存 / NVD 频率 | RM `CLK_DOMAINS` |
-| 占用率、引擎占用 | RM `UTIL_V2` |
-| P-State | RM `PERF` 查询 |
-| 显存用量 / 总量 | RUSD |
-| 平均功耗、瞬时功耗、TGP、功率上限 | RUSD |
-| 每个风扇的转速 | RUSD `fanCoolerStatus.rpmCurr[]` |
-| 降频原因、ECC、BAR1 | RUSD（固件提供时） |
-| PCIe 代数 | RUSD |
-| PCIe 宽度 | `IOPCIExpressLinkStatus` |
+| `kern.nvgputemp` `nvgpupower` `nvgpufan` `nvgutil` | temperature, average power, fan RPM, utilisation |
+| `kern.nvgvramused` `nvgvramtotal` | VRAM used / total (MB) |
+| `kern.nvggpcclk` `nvgdramclk` `nvgpstate` | core clock, memory clock, p-state |
+| `kern.nvgutilfb` `nvgutilenc` `nvgutildec` | memory-bandwidth / encoder / decoder utilisation |
+| `kern.nvgutiljpg` `nvgutilofa` | JPEG / optical-flow engine utilisation |
+| `kern.nvgpufanraw` `nvgpufancount` | raw RPM of the 16 fan slots, number of controllers |
+| `kern.nvgpuprocpid0..4` `nvgpuprocutil0..4` `nvgpuprocraw0..4` | busiest GPU processes (pid, integer %, raw ×100) |
+| `kern.nvgpudiscover` | how the driver was located (`via=property/platform`, scan result, agreement) |
+| `kern.nvgpulayoutsrc` | where the layout came from: `current:<sha8>`, `table:<version>`, `disk`, `forced:<version>` |
+| `kern.nvgpucmd` | 1 = issue RM control commands; 0 = RUSD only (writable, for diagnosis) |
+| `kern.nvgpuvramtemp` | VRAM temperature in °C (0 when the card reports none) |
+| `kern.nvgputhermstat` `nvgputhermcount` `nvgputhermraw` | driver-side thermal sensor probe |
 
-RUSD 是 GSP 固件维护的共享内存，只有驱动能创建，kext 借驱动自身的内核入口把它建出来读；RM 的
-控制命令由 kext 通过驱动的内部 client 发出。
+`nvgputhermstat` is 1 when the driver accepted the thermal query and `nvgputhermcount` is the sensor count
+(1 on the tested RTX 4060 Laptop GPU: the GPU sensor only).
 
-读不到的两项：**电压**（驱动里的 `osGetGpuRailVoltage` 系列函数直接返回 `0x56`）、**VBIOS 版本**
-（显卡 ROM 未解码）。
+It is injected by OpenCore (`EFI/OC/Kexts/SMCNvidiaGPU.kext`), never patches the NVIDIA driver, and needs
+no background process — all collection happens inside the kext, on the kernel side.
 
-## 菜单栏程序
+## Data sources
 
-菜单栏分两行显示温度、利用率、显存、频率与功耗；左键看读数（含占用最高的进程），右键是复制、刷新、
-开机自启动、菜单栏显示内容、语言等操作。
+| Data | Source |
+|---|---|
+| Temperature | RM `THERMAL_SYSTEM_EXECUTE_V2` |
+| VRAM temperature | RUSD `temperatures[MEMORY]` (GDDR7 on GB203, 15–20 °C above the core) |
+| Core / memory / NVD clocks | RM `CLK_DOMAINS` |
+| Utilisation and engine load | RM `UTIL_V2` |
+| P-state | RM `PERF` query |
+| VRAM used / total | RUSD |
+| Average power, instant power, TGP, power limit | RUSD |
+| Per-fan RPM | RUSD `fanCoolerStatus.rpmCurr[]` |
+| Throttle reasons, ECC, BAR1 | RUSD (when the firmware fills them) |
+| PCIe generation | RUSD |
+| PCIe width | `IOPCIExpressLinkStatus` |
 
-![菜单栏程序](screenshots/menu-cn-2.6.png)
+RUSD is shared memory maintained by the GSP firmware; only the driver can create it, so the kext creates and
+reads it from the kernel side through the driver's own entry points. The RM control commands are issued by
+the kext through the driver's internal client.
 
-![菜单栏](screenshots/menubar.png) ![菜单栏风扇](screenshots/menubar-fans.png)
+Two values are not available: **voltage** (`osGetGpuRailVoltage` and its siblings in the driver return
+`0x56`) and the **VBIOS version** (the card ROM is not decoded).
 
-- 「功耗与温度」里是**核心温度**和**显存温度**两行，都随温度自动变色（核心 60/75 度、显存 80/92 度
-  转橙转红，GDDR7 常温就有 60 多度）；显卡不上报显存温度时该行自动隐藏；
-- 风扇转子按控制器数量绘制、按真实转速旋转，**默认关闭**（右键 → 菜单栏显示 → 风扇 打开）；
-- 同一控制器下并联的风扇共用一条读数，停转的那一路仍占一行并标注「停转」；
-- 显卡不报风扇的笔记本改读系统 SMC 风扇，台式卡永不回退；
-- 表头下面单列一行 **Metal 支持**（如 `Metal 4`），取自系统的 Metal 设备信息；下一行是 **CUDA**，
-  显示系统信息里的 CUDA 版本（如 `12.9（兼容接口）`），点开是子菜单：设备名、后端、计算能力、
-  SM 数、CUDA 核心、显存总量、每块线程、Warp、共享内存、ECC；没装 CUDA 时这一行和子菜单一起隐藏；
-- 温度跟随系统设置（系统设置 → 通用 → 语言与地区 → 温度），摄氏/华氏自动切换；
-- 多卡时 CUDA 子菜单按 `GPU 0` / `GPU 1` 分块显示（目前只在本机单卡上验证过）；温度、功耗、
-  风扇、显存、频率这些**传感器行仍只描述 kext 绑定的那一块卡**，多卡要等 kext 侧按 GPU 分别建
-  RUSD 之后才能补上；
-- `引擎` 一行给出 FB / 编 / 解 / JPG / OFA 五路利用率；功率上限被驱动钳制时显示「生效 ← 请求」，
-  笔记本上开驱动的功耗预算（`nvrmtgp=1`）后还会多一行「电源预算」。
+## Menu bar app
 
-### 菜单栏里的其他工具与权限弹窗
+The menu bar shows temperature, utilization and VRAM on one line and clocks and power on the other; left click
+shows readings (including the busiest GPU processes), right click holds copy, refresh, start at login, menu bar
+contents and language.
 
-- **Face Unlock**：用摄像头扫脸解锁锁屏，并用 `pam_faceauth` 批准 `sudo`。人脸识别在 `facecore/`
-  里用 Rust + ONNX Runtime 在本机 CPU 上跑，特征和登录密码加密保存；细节见 [FACEUNLOCK.md](FACEUNLOCK.md)。
-- **TCC 权限弹窗**：app 监听 `tccd` 对相机 / 麦克风的拒绝日志，弹出一个和 macOS 原生提示一致的
-  **Liquid Glass** 窗口（`NSGlassEffectView`；macOS 26 以下回退到 `NSVisualEffectView`）。点 **Allow**
-  会用 `TCCAccessSetForBundle` 写入授权，关闭并自动重新打开请求权限的 app；点 **Don’t Allow** 会写入
-  拒绝记录，并把这次请求记在 `UserDefaults` 的 `TCCDeniedRequests` 里，之后不再重复弹窗。
-- **仪表盘与桌面小组件**：Liquid Glass 面板显示 GPU / CPU 曲线、进程、风扇、内存、磁盘、网络和电池
-  （`Dashboard.swift`）；桌面小组件把读数贴在桌面上（`DesktopWidget.swift`）。
-- **清理与隐私工具**：缓存 / 日志清理、废纸篓、卸载应用、选择文件粉碎、刷新 DNS 等
-  （`Cleaner.swift`、`CleanMenu.swift`）。
-- **鼠标宏与输入**：录制鼠标宏并映射到侧键或操作，支持平滑滚动、按应用切换输入法规则和鼠标电量
-  （`InputCore.swift`、`syscore/inputcore.rs`）。
-- **其他**：按需把 NTFS 卷挂载为可写（`NTFS.swift`，需要 ntfs-3g + fuse-t）、MysticLight 键盘 RGB
-  （`MysticLight.swift`，只写 RAM）、人脸扫描时的刘海 HUD（`NotchOverlay.swift`），以及 CPU / 系统
-  统计（`CPUStatus.swift`、`SystemStats.swift`、`syscore/`）。
+![Menu bar app](screenshots/menu-en-2.6.png)
 
-## 环境
+![Menu bar](assets/screenshots/bar.png)
 
-RTX 5080（GB203），macOS 26.7.1。上游驱动是 [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)，
-fork 链为 nullmoth → [HighDelay](https://github.com/HighDelay/nvidia-macos-driver) →
-[GeekAudio](https://github.com/GeekAudio/nvidia-macos-driver)。
+![Dashboard](assets/screenshots/dashboard.png)
 
-实测过：上游 3.1（NVIDIA 620.70.06）；HighDelay 与 GeekAudio 同步的
-3.0.4 – 3.0.5 与 3.2 nvk 构建（多个，两个仓库版本对齐）；以及早期 GeekAudio 的
-[2.8.1 rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)（含 #479 遥测）。
-每个构建都逐字节核对签名后单独加表。
+![Desktop widget](assets/screenshots/widget.png)
 
-## 兼容性
+More screenshots: [`assets/screenshots/`](assets/screenshots/) (dashboard, widget, tools, menu bar) and
+[`screenshots/`](screenshots/) (full menu, nvidia-smi, fan rotors).
 
-macOS 27 尚未支持：只在 macOS 15 / 26 上验证过，升级到 27 后 kext 可能加载不上或读不到数据。
+- Power & temperature carries **core** and **VRAM** temperature side by side, both colour-coded as they heat
+  up (core 60/75 °C, VRAM 80/92 °C — GDDR7 idles in the low 60s); the VRAM row hides itself when the card
+  reports none;
+- Fan rotors are drawn per controller at the real speed and are **off by default** (right-click → Menu bar → Fans);
+- Fans wired in parallel share one reading; a stopped controller keeps its row, marked "stopped";
+- Laptops whose card reports no fan fall back to the system SMC fans; desktop cards never do;
+- A separate **Metal support** row under the header shows the Metal device version (e.g. `Metal 4`);
+- The next row, **CUDA**, shows the version System Information reports (e.g. `12.9 (compatibility
+  interface)`) and opens a submenu with the device name, backend, compute capability, SM count, CUDA
+  cores, memory, block limits, warp size, shared memory and ECC; the row and its submenu disappear when no CUDA driver
+  is installed, and with more than one card the submenu gets one block per GPU;
+- Temperatures follow the system setting (System Settings → General → Language & Region → Temperature),
+  so Celsius and Fahrenheit switch automatically;
+- With more than one card the CUDA submenu splits into `GPU 0` / `GPU 1` blocks (only ever exercised on
+  a single-card machine so far); the sensor rows (temperature, power, fans, VRAM, clocks) still describe
+  the one GPU the kext bound, and follow multi-GPU once the kext builds a RUSD block per card;
+- The `Engines` row carries all five engines (FB / enc / dec / JPG / OFA); when the driver clamps the power
+  limit the row reads `effective ← requested`, and on laptops with the driver's power budget (`nvrmtgp=1`)
+  a `Power budget` row says whether it follows the mains or the battery.
 
-在 RTX 5080（GB203）+ [NullMoth 驱动](https://github.com/nullmoth/nvidia-macos-driver)上验证的驱动版本：
+### Other app tools and the permission prompt
 
-| 驱动版本 | 状态 | 绑定表 |
+- **Face Unlock**: unlock the lock screen with the camera and approve `sudo` through `pam_faceauth`.
+  Face detection runs on this Mac's CPU in Rust + ONNX Runtime (`facecore/`); embeddings and the login
+  password are stored encrypted. The scan restarts cleanly after sleep, display sleep or a long lock:
+  the app watches sleep/wake, rebuilds the camera session when it stops delivering fresh frames, gives
+  the lock screen 1.5 s to settle, prevents App Nap during a scan and retries the password up to three
+  times. See [FACEUNLOCK.md](FACEUNLOCK.md).
+- **TCC permission prompt**: the app watches `tccd` logs for camera / microphone denials and shows a
+  prompt that matches the native macOS one, built with **Liquid Glass** (`NSGlassEffectView`, with
+  `NSVisualEffectView` fallback below macOS 26). **Allow** records the grant with
+  `TCCAccessSetForBundle`, quits the requesting app and opens it again; **Don’t Allow** records the
+  denial and remembers the request in `UserDefaults` (`TCCDeniedRequests`) so the same prompt does not
+  come back.
+- **Dashboard and desktop widget**: a Liquid Glass panel with GPU / CPU history, processes, fans, memory,
+  disk, network and battery (`Dashboard.swift`), plus a desktop widget pinned to the wallpaper
+  (`DesktopWidget.swift`).
+- **Cleanup and privacy tools**: cache / log cleaning, Trash, app uninstall, selective file shredding and
+  DNS flush (`Cleaner.swift`, `CleanMenu.swift`).
+- **Mouse macros and input**: record mouse macros and map them to side buttons or actions, plus smooth
+  scrolling, per-app input-source rules and mouse battery (`InputCore.swift`, `syscore/inputcore.rs`).
+- **More**: read-write NTFS on demand (`NTFS.swift`, needs ntfs-3g + fuse-t), MysticLight keyboard RGB
+  (`MysticLight.swift`, RAM only), a notch HUD while a face is scanned (`NotchOverlay.swift`) and
+  CPU / system statistics (`CPUStatus.swift`, `SystemStats.swift`, `syscore/`).
+
+## Tested device
+
+| | |
+|---|---|
+| Laptop | MSI Katana 15 B13VFK (MS-1585) |
+| CPU | Intel Core i7-13620H — 6 P-cores + 4 E-cores, 10 cores / 16 threads |
+| Memory | 16 GB DDR5-5200 |
+| GPU | NVIDIA GeForce RTX 4060 Laptop GPU, 8 GB (AD107) |
+| Storage | 1 TB Samsung MZVL41T0HBLB NVMe SSD |
+| Display | 1920 × 1080, 144 Hz |
+| OS | macOS 26.7.3 (25G342), SMBIOS MacBookPro16,2 |
+| Driver stack | NullMoth NVIDIA driver / NVK 3.4, kext 2.6, app 2.23 |
+
+The driver comes from [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver); the
+fork chain is nullmoth → [HighDelay](https://github.com/HighDelay/nvidia-macos-driver) →
+[GeekAudio](https://github.com/GeekAudio/nvidia-macos-driver). The NVK driver 3.4 is installed on this
+laptop, and the kext binds through its built-in table or the disk-side layout resolver. Every table was
+checked byte-for-byte against the driver before it was added.
+
+## Compatibility
+
+macOS 27 is not supported yet: everything is verified on macOS 15 and 26 only, and on 27 the kext may fail to load or read nothing.
+
+Driver builds tested on this laptop — RTX 4060 Laptop GPU (AD107) — with the
+[NullMoth driver](https://github.com/nullmoth/nvidia-macos-driver):
+
+| Driver | Status | Binding table |
 |---|---|---|
-| 2.5.4 – 3.2 | ✅ | 内置 16 张，按二进制自动匹配 |
-| 其他版本 | 自适应 | 没有表时读盘解析（默认开启），读不出就拒绝绑定 |
+| 2.5.4 – 3.2 | ✅ | 16 built in, matched by binary |
+| anything else | automatic | layout read from disk (on by default); refused if it cannot be decoded |
 
-这一段覆盖了上游的 2.6.x / 2.7.x / 2.8 / 2.8.1 / 2.9 / 3.0 / 3.1 / 3.2，以及 fork 链上的
-HighDelay 与 GeekAudio 同步的 3.0.4 – 3.0.5、3.2 nvk 构建、早期 GeekAudio 2.8.1 rc3（#479 遥测、重新链接过）——
-它们各自有独立的表，装哪一版都会自动认。
+That range covers upstream 2.6.x / 2.7.x / 2.8 / 2.8.1 / 2.9 / 3.0 / 3.1 / 3.2, plus the 3.0.4 – 3.0.5 and 3.2
+nvk builds that HighDelay and GeekAudio keep in sync and GeekAudio's earlier 2.8.1 rc3 (#479 telemetry, relinked)
+— each has its own table and is matched automatically.
 
-上游 2.8.1 与 2.8 的代码布局完全一致（入口签名逐字节相同），共用同一张表；
-[GeekAudio v2.8.1-geekaudio.1-rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)
-叠加了 #479 遥测并重新链接，单独一张表。不匹配时只会拒绝绑定、不会乱调。
+Upstream 2.8.1 keeps the exact code layout of 2.8 (every entry signature is byte-identical), so both share
+one table. [GeekAudio v2.8.1-geekaudio.1-rc3](https://github.com/GeekAudio/nvidia-macos-driver/releases/tag/v2.8.1-geekaudio.1-rc3)
+adds the #479 telemetry and is relinked, hence its own table. A build that matches nothing is refused rather
+than mis-called.
 
-驱动 **2.7.2 起** 出于安全考虑不再把内核地址写成 `phys-for-va` 属性（任何程序都能读到）。本 kext **1.8 起**
-改用驱动留给内核客户端的 `nvDisplayPointers` 平台函数取地址，并保留两条兜底路径；1.7 及更早的 kext
-在 2.7.2 上会定位不到驱动、传感器为空（不会崩溃，也不会乱调）。
+Driver **2.7.2 and later** no longer publish the kernel address as a `phys-for-va` property (any process could read it).
+From kext **1.8** on the address comes from the `nvDisplayPointers` platform function the driver offers to
+kernel clients, with two fallbacks. Kext 1.7 and older cannot locate the driver on 2.7.2, so every sensor
+stays empty (it does not crash and never calls the wrong address).
 
-### 与 NVIDIA 驱动的关系
+### Relationship to the NVIDIA driver
 
-驱动作者正在评审一个把功率、频率、风扇采样做进 NVRM 本身的 PR
-（[nullmoth/nvidia-macos-driver#479](https://github.com/nullmoth/nvidia-macos-driver/pull/479)），
-它的传感器选型与监控键名参考了本项目（MIT，已在对方的 `NOTICE` 与 `licenses/` 里署名）。
+An open pull request adds power, clock and fan sampling to NVRM itself
+([nullmoth/nvidia-macos-driver#479](https://github.com/nullmoth/nvidia-macos-driver/pull/479)); its sensor
+selection and monitoring key names follow this project (MIT, credited in that repository's `NOTICE` and
+`licenses/`).
 
-两者不冲突，作用也不同：驱动原生方案主要写 IORegistry 的 `PerformanceStatistics`；温度、每个风扇的转速
-仍是本 kext 通过 SMC 键（`TG0D`/`TG0P`/`TG0d`、`F2Ac`/`F3Ac`）发布给 iStat Menus，菜单栏程序则依赖本 kext
-发布的 `kern.nvgpu*` sysctl。
+The two do not conflict and do different jobs: the driver-side path mainly writes IORegistry
+`PerformanceStatistics`; temperature and per-fan RPM still reach iStat Menus through this kext's SMC keys
+(`TG0D`/`TG0P`/`TG0d`, `F2Ac`/`F3Ac`), and the menu bar app reads the `kern.nvgpu*` sysctls this kext publishes.
 
-带 #479 遥测的驱动构建（目前是 GeekAudio 分支）会**自己**发布 GPU 风扇的 SMC 键：风扇追加在原有清单之后
-（本机 `FNum` 7→9，`F7Ac`/`F8Ac`）。检测到该属性时，本 kext 把自家占用的 `F2Ac`/`F3Ac` 读数置 0，
-避免风扇列表里出现两组相同的 GPU 风扇。
+Driver builds carrying the #479 telemetry (currently the GeekAudio branch) publish their own GPU fan SMC keys,
+appended after the existing inventory (`FNum` 7→9, `F7Ac`/`F8Ac` here). When that property is present this kext
+reports 0 on the slots it adopted (`F2Ac`/`F3Ac`) so fan lists do not show the GPU twice.
 
-遇到问题请在本仓库的 Issues 里提出，并附上：`sysctl kern.nvgpustate`、`./build/nvstat all` 的输出、
-macOS 版本与 NVIDIA 驱动版本。
+Please open an issue in this repository and include the output of `sysctl kern.nvgpustate`,
+`./build/nvstat all`, plus your macOS and NVIDIA driver versions.
 
-### 实验选项与读数
+### Experimental options and the readings
 
-驱动 2.9 的实验特性里有几项会改变本工具读到的数，属正常现象：
+Three of driver 2.9's experimental features change what this tool shows, and that is expected:
 
-- `nvrmaspm=1`（空闲链路省电）与 `nvrtd3=1`（GPU 深度睡眠）会让 PCIe 链路在空闲时降到 Gen1、
-  功耗降到个位数；菜单里显示的是**当前**链路与**当前**功耗，负载上来就恢复。
-- `nvrmtgp=1`（笔记本功耗预算）会按电源状态调整功率上限：此时「功率上限」一行出现
-  `生效值 ← 请求值`，「电源预算」一行显示跟随交流还是电池。
-- AMD 台式机上，1401 会安装 SMCSuperIO 与 VirtualSMC 传感器插件，它们负责**主板**风扇；
-  GPU 风扇仍由本 kext 发布在 `F2Ac`/`F3Ac`，检测到驱动自己发布风扇键时本 kext 会让位，不会出现重复。
+- `nvrmaspm=1` (idle link power saving) and `nvrtd3=1` (GPU deep sleep) drop the PCIe link to Gen1 and the
+  power draw to single digits while idle; the menu shows the **current** link and the **current** draw, and
+  both return as soon as there is work.
+- `nvrmtgp=1` (laptop power budget) adjusts the power limit with the power source: the limit row then reads
+  `effective ← requested` and a `Power budget` row says whether it follows the mains or the battery.
+- On AMD desktops 1401 also installs SMCSuperIO and the VirtualSMC sensor plugins, which own the **motherboard**
+  fans. The GPU fans stay on this kext's `F2Ac`/`F3Ac`, and when the driver publishes its own fan keys this kext
+  steps aside, so nothing is listed twice.
 
-## 安装
+## Install
 
-1. 把 `SMCNvidiaGPU.kext` 拷进 `EFI/OC/Kexts/`；
-2. 在 `config.plist` 的 `Kernel > Add` 里加一条（OCAT 或 ProperTree 都可以）；
-3. 重启。
+1. Copy `SMCNvidiaGPU.kext` into `EFI/OC/Kexts/`.
+2. Add it to `Kernel > Add` in `config.plist` (OCAT or ProperTree will do).
+3. Reboot.
 
-从仓库安装可以用脚本代劳（会自动挂载 ESP、改写 `config.plist`、清理旧文件）：
+From the repository, the script can do it for you (it mounts the ESP, edits `config.plist` and cleans up old
+files):
 
 ```bash
 sudo ./install.sh
-./app/install.sh           # 菜单栏程序，装到 ~/Applications，不需要 sudo
+./app/install.sh           # menu bar app into ~/Applications, no sudo needed
 sudo shutdown -r now
 ```
 
-卸载：`sudo ./install.sh --uninstall`。若装完无法开机，在 boot-args 加 `nvsensoff=1`。
+Uninstall with `sudo ./install.sh --uninstall`. If the machine no longer boots, add `nvsensoff=1` to
+boot-args.
 
-驱动更新会改变内核偏移。kext 内置 2.5.4 – 3.1 各版本的绑定表，命中表就直接用；遇到没有表的版本，
-默认会从磁盘读驱动、现场解析布局（见下面的 `nvsmcauto`），多数情况下升级驱动后不用重编、也不用换 kext。
-只有内置表和读盘都解析不出时，才需要按本机 NVRM 重新生成绑定表：
+Driver updates change the kernel offsets. The kext ships tables for 2.5.4 – 3.1, so a matching build binds
+straight away; a build with no table is decoded from disk at boot (see `nvsmcauto` below), which means a driver
+update usually needs neither a rebuild nor a new kext. Only when both the tables and that disk pass fail do you
+need to regenerate the table from the installed NVRM:
 
 ```bash
 NVRM=/Library/Extensions/NVRM.kext/Contents/MacOS/NVRM ./kext/build.sh
 ```
 
-也可以先用 `nvsmcforce=1` 临时强制绑定（跳过签名校验，地址不匹配时可能导致内核崩溃，仅作应急）。
-编译整体依赖 VirtualSMC 与 Lilu 的源码：
+`nvsmcforce=1` remains as an emergency fallback: it binds anyway, skipping the signature check (wrong addresses
+can panic the kernel). Building needs the VirtualSMC and Lilu sources:
 
 ```bash
-VSMCDIR=/path/to/VirtualSMC LILUDIR=/path/to/Lilu/Lilu kext/build.sh              # 正式版
-MODE=debug VSMCDIR=/path/to/VirtualSMC LILUDIR=/path/to/Lilu/Lilu kext/build.sh  # 调试版
+VSMCDIR=/path/to/VirtualSMC LILUDIR=/path/to/Lilu/Lilu kext/build.sh              # release
+MODE=debug VSMCDIR=/path/to/VirtualSMC LILUDIR=/path/to/Lilu/Lilu kext/build.sh  # debug
 ```
 
-## 启动参数
+## Boot arguments
 
-加在 OpenCore 的 `boot-args` 里：
+Add these to OpenCore's `boot-args`:
 
-- `nvsmcforce=1`：驱动更新后没有匹配的签名也强制绑定，跳过入口校验、按锚点选最接近的一套表；
-  地址不对可能导致内核崩溃，仅在读不到传感器时临时用。
-- `nvsmcauto=0`：关闭「读盘自动解析」，只用内置表。该功能默认开启：驱动版本没有内置表时，开机从
-  `/Library/Extensions/NVRM.kext`（其次 `/System/Library/Extensions/NVRM.kext`）读它的符号表和 `OBJGPU`
-  字段偏移；只有每个函数开头、以及每条取偏移的指令都与内存中实际加载的代码一致时才绑定。内置表始终优先，
-  读盘只在没有表匹配时发生。
-- `nvrmpath=/绝对路径/NVRM`：配合读盘自动解析（默认开启）。驱动不在上面两个位置（例如 OpenCore 从 EFI 注入）时，
-  把同一个 `NVRM` 二进制复制到系统盘再指向它；文件与实际加载的驱动不一致时不会绑定。
-- `nvsensoff=1`：让 kext 完全不碰驱动，只加载不读取。
+- `nvsmcforce=1`: bind even when no signature matches after a driver update — the entry checks are skipped and
+  the closest table is picked by its anchor. Wrong addresses can panic the kernel, so it is a last resort.
+- `nvsmcauto=0`: turn the disk-side auto-detect off and rely on built-in tables only. It is on by default:
+  when no built-in table matches the driver, the kext reads `NVRM`'s symbol table and `OBJGPU` field offsets
+  from `/Library/Extensions/NVRM.kext` (then `/System/Library/Extensions/NVRM.kext`) at boot, and binds only
+  if every function prologue and every instruction a field offset was decoded from still match the loaded
+  code. Built-in tables always win; nothing is read from disk unless no table matches.
+- `nvrmpath=/absolute/path/NVRM`: use with the disk-side auto-detect (on by default) when the driver lives elsewhere (for example an
+  EFI-injected copy): put the same `NVRM` binary on the system volume and point at it. A file that differs
+  from the loaded driver is refused.
+- `nvsensoff=1`: the kext loads but never touches the driver.
 
-## 验证
+## Verify
 
 ```bash
 sysctl kern.nvgpustate kern.nvgputemp kern.nvgpupower kern.nvgpufan
@@ -188,90 +252,73 @@ sysctl kern.nvgpupciegen kern.nvgpupciewidth
 ./build/nvstat all
 ```
 
-- `kern.nvgpustate` 显示 `waiting for the NVRM service`：驱动没起来；
-- 显示 `does not match`：先看 `kern.nvgpulayoutsrc` —— 若是 `none`，说明内置表和读盘都没成，
-  可加 `nvrmpath=/路径/NVRM` 指到驱动文件，或用 `nvsmcforce=1` 临时强制绑定；
-- `kern.nvgpurusddump` 可以导出整个 RUSD 块（十六进制），用来排查未解码的字段。
+- `waiting for the NVRM service` in `kern.nvgpustate`: the driver is not up.
+- `does not match`: check `kern.nvgpulayoutsrc` first — `none` means neither the tables nor the disk pass
+  worked; point `nvrmpath=/path/to/NVRM` at the driver, or bind with `nvsmcforce=1` for the moment.
+- `kern.nvgpurusddump` dumps the whole RUSD block in hex, which is how undecoded fields are found.
 
-## 提供给监控工具
+## What is exposed
 
-SMC 键：
+### nvidia-smi compatible command
 
-| 键 | 内容 |
-|---|---|
-| `TG0D` `TG0P` `TG0d` `TG0p` | GPU 温度（sp78） |
-| `F2Ac` `F3Ac` | GPU 风扇 1/2 转速（fpe2） |
-| `F2Mn` `F2Mx` `F3Mn` `F3Mx` | 转速上下限 |
-| `F2ID` `F3ID` | 风扇名称（ch8*） |
-
-GPU 加速器节点的 `PerformanceStatistics` 里另有 `Core Clock(MHz)`、`Memory Clock(MHz)`、
-`Device Utilization %`、`Fan Speed(RPM)`、`Fan Speed(%)`、`Total Power(W)`、`vramUsedBytes`
-等 iStat Menus 会读取的键。
-
-### nvidia-smi 兼容命令
-
-菜单栏程序里已经带了 `nvidia-smi`：右键菜单 →「安装 nvidia-smi 命令」即可，
-不用另外下载文件（原生 C 实现，不依赖 Python）。也可以不安装直接用：
+The menu bar app already carries `nvidia-smi`: right-click → "Install nvidia-smi command".
+Nothing else to download (native C, no Python). To use it without installing:
 
 ```sh
 /Applications/SMCNvidiaGPUStatus.app/Contents/MacOS/SMCNvidiaGPUStatus --nvidia-smi -q
 ```
 
-支持 `nvidia-smi`、`-L`、`-q`、`-V`、`--query-gpu=... --format=csv,noheader`、
-`dmon`/`pmon`，数据来自本 kext 的 sysctl（kext 没加载时回退到 NVAccel 的
-`PerformanceStatistics`）。NVK 拿不到的字段（per-process 显存、真实 UUID、MIG、
-Persistence Mode）显示 `N/A`，不编造。
+`nvidia-smi`, `-L`, `-q`, `-V`, `--query-gpu=... --format=csv,noheader`, `dmon` and `pmon` all work,
+sourced from this kext's sysctls (falling back to NVAccel's `PerformanceStatistics`). Fields NVK cannot
+provide (per-process memory, a real UUID, MIG, persistence mode) read `N/A` rather than being invented.
 
-机器上没装 CUDA 时，菜单里的 `CUDA` 行连同子菜单一起隐藏；命令照常工作，只是
-`CUDA Version` 和 `cuda_version` 字段变成 `N/A`。
+Without a CUDA driver installed, the `CUDA` row and its submenu are hidden entirely; the command still
+works — `CUDA Version` and the `cuda_version` field simply read `N/A`.
 
-只要命令、不装 app 的话，源码在 `tools/nvidia-smi/`，`sudo ./install.sh` 会现编译再装到
-`/usr/local/bin/nvidia-smi`。
+If you want only the command, the source lives in `tools/nvidia-smi/`; `sudo ./install.sh` builds and
+installs it to `/usr/local/bin/nvidia-smi`.
 
-iStat Menus 的 GPU 面板会把百分比键当成独立记录多显示一条风扇行；它的 CPU 面板风扇读数依赖该键，
-因此保留。频率两行都以显卡名作标题，第一行是核心频率，第二行是显存频率。
+SMC keys:
 
-脚本或其它工具可以直接读 sysctl（这些数据不进 SMC，iStat 看不到）：
-
-| 键 | 内容 |
+| Key | Content |
 |---|---|
-| `kern.nvgputemp` `nvgpupower` `nvgpufan` `nvgutil` | 温度、平均功耗、风扇转速、利用率 |
-| `kern.nvgvramused` `nvgvramtotal` | 显存已用 / 总量（MB） |
-| `kern.nvggpcclk` `nvgdramclk` `nvgpstate` | 核心频率、显存频率、P-State |
-| `kern.nvgutilfb` `nvgutilenc` `nvgutildec` | 显存带宽 / 编码 / 解码利用率 |
-| `kern.nvgutiljpg` `nvgutilofa` | JPEG / 光流引擎利用率 |
-| `kern.nvgpufanraw` `nvgpufancount` | 16 个风扇槽的原始转速、控制器数量 |
-| `kern.nvgpuprocpid0..4` `nvgpuprocutil0..4` `nvgpuprocraw0..4` | 占用最高的几个进程（PID、整数百分比、×100 原始值） |
-| `kern.nvgpuvramtemp` | 显存温度（°C，显卡不上报时为 0） |
-| `kern.nvgputhermstat` `nvgputhermcount` `nvgputhermraw` | 驱动侧热传感器探测结果 |
-| `kern.nvgpudiscover` | 驱动的定位方式（`via=property/platform`、扫描结果、是否一致） |
-| `kern.nvgpulayoutsrc` | 当前布局从哪来：`current:<sha8>`、`table:<版本>`、`disk`、`forced:<版本>` |
-| `kern.nvgpucmd` | 1 = 照旧发 RM 控制命令；0 = 只用 RUSD 共享内存（可写，排查用） |
+| `TG0D` `TG0P` `TG0d` `TG0p` | GPU temperature (sp78) |
+| `F2Ac` `F3Ac` | GPU fan 1/2 RPM (fpe2) |
+| `F2Mn` `F2Mx` `F3Mn` `F3Mx` | RPM limits |
+| `F2ID` `F3ID` | Fan names (ch8*) |
 
-`nvgputhermstat` 为 1 表示驱动接受了热传感器查询，`nvgputhermcount` 是传感器数量（本机 GB203 为 1，只有 GPU 温度）。
+The GPU accelerator node's `PerformanceStatistics` also carries `Core Clock(MHz)`, `Memory Clock(MHz)`,
+`Device Utilization %`, `Fan Speed(RPM)`, `Fan Speed(%)`, `Total Power(W)`, `vramUsedBytes` and the other
+keys iStat Menus reads.
 
-## 许可
+iStat Menus shows one extra fan row in percentage form in its GPU panel, because the percentage key is
+treated as a separate record; its CPU panel fan reading depends on that key, so it stays. Both clock rows
+are titled with the GPU name — the first is the core clock, the second the memory clock.
 
-MIT，见 [LICENSE](LICENSE)。RUSD 结构体与 PCIe 位域布局取自
-[NVIDIA open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules)（MIT）。
+## License
 
-## 致谢
+MIT, see [LICENSE](LICENSE). RUSD structures and the PCIe bit fields come from
+[NVIDIA open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules) (MIT).
 
-这个项目站在别人的成果上：
+## Acknowledgements
 
-- [VirtualSMC](https://github.com/acidanthera/VirtualSMC) 与 [Lilu](https://github.com/acidanthera/Lilu)：
-  插件 SDK 与 kext 基础设施；
-- [OpenCore](https://github.com/acidanthera/OpenCorePkg)：让第三方 kext 能先于 NVRM 注入内核；
-- [NVIDIA open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules)：RUSD 共享内存
-  （`cl00de.h`）与 PCIe 位域布局的定义，没有这份公开源码就只能靠猜；
-- [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver)：本机运行的 NVRM 驱动，
-  绑定表的偏移与机器码签名都从它提取；
-- [iStat Menus](https://bjango.com/mac/istatmenus/)：监控端的接入目标，键名与显示规则都是以它的行为为准
-  一点点对出来的。
-- [Druboo666](https://github.com/Druboo666/SMCNvidiaGPU)：`nvsmcauto` 的运行时解析器（`kext/nvrm_runtime.h`）
-  与 `tools/test` 来自他的实现，本仓库只加了开关与文档。
+This project builds on other people's work:
 
-特别感谢 [Cheng-02](https://github.com/Cheng-02)：驱动 2.8 的绑定表由他提交（PR #1），
-在本机上逐字节核对后并入回退表。
+- [VirtualSMC](https://github.com/acidanthera/VirtualSMC) and [Lilu](https://github.com/acidanthera/Lilu)
+  for the plugin SDK and the kext infrastructure;
+- [OpenCore](https://github.com/acidanthera/OpenCorePkg), which lets a third-party kext load before NVRM;
+- [NVIDIA open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules) for the RUSD shared
+  memory layout (`cl00de.h`) and the PCIe bit fields — without that public source this would have been
+  guesswork;
+- [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver), the NVRM build used here and
+  the source of every offset and machine-code signature in the binding table;
+- [iStat Menus](https://bjango.com/mac/istatmenus/), whose keys and display rules defined what this plugin
+  had to publish.
+- [Druboo666](https://github.com/Druboo666/SMCNvidiaGPU): the runtime resolver (`kext/nvrm_runtime.h`) and
+  `tools/test` behind `nvsmcauto` come from their implementation; this repository only adds the switch and docs.
 
-以及所有在黑苹果上折腾显示输出和传感器的人 —— 论坛里的旧帖子和踩坑记录省了很多时间。
+Special thanks to [Cheng-02](https://github.com/Cheng-02), who contributed the driver 2.8 binding table
+(PR #1); it was verified byte for byte here and merged into the fallback tables.
+
+And everyone who has wrestled with graphics and sensors on a Hackintosh — the old forum threads and notes
+saved a lot of time.

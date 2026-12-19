@@ -1,42 +1,59 @@
-# Face unlock — buka layar kunci dan sudo dengan wajah
+# Face Unlock — unlock the lock screen and approve `sudo` with your face
 
-Fitur ini mengikuti ide Glance, tetapi dibuat sendiri di dalam app menu bar
-`SMCNvidiaGPUStatus`:
+Face Unlock is built into the `SMCNvidiaGPUStatus` menu bar app, inspired by Glance but implemented
+inside this project.
 
-- **Pengenalan wajah di Rust** (`src/facecore/`): SCRFD deteksi + ArcFace embedding (ONNX Runtime di
-  CPU), dibuild jadi `libfacecore.a` lalu di-link ke app Swift. Lihat `facecore/README.md`.
-- **Layar kunci**: saat layar terkunci, app menyalakan kamera (640×480, polling 0,2 detik) dan
-  mencocokkan wajah. Kalau cocok dua frame berturut-turut (dan lulus liveness atau menunggu maksimal
-  8 poll), app mengetik password login (lewat CGEvent) lalu Return, dengan satu kali coba ulang bila
-  layar belum terbuka. Butuh izin **Accessibility**. Kamera mati lagi setelah 20 detik; bila layar
-  masih terkunci, scan dimulai lagi setelah jeda 2 detik. Kamera juga mati segera saat layar dibuka.
-- **sudo (PAM)**: `pam_faceauth.so` bertanya ke app lewat socket Unix
-  `/tmp/smcnvidia-faceauth-<uid>.sock` (pemilik user, mode 0600). App scan wajah maksimal 5 detik
-  (timeout modul 8 detik), jawab OK/NO. Kalau gagal, tidak ada app, atau timeout, sudo kembali ke
-  prompt password biasa. Hanya berlaku untuk `sudo` di Terminal; prompt admin GUI (System Settings,
-  installer) tidak lewat PAM.
+- **Face recognition in Rust** (`facecore/`): SCRFD detection + ArcFace embedding on the CPU through
+  ONNX Runtime. It is built as `libfacecore.a` and linked into the Swift app. See
+  [`facecore/README.md`](facecore/README.md).
+- **Lock screen**: when the screen is locked, the app turns on the camera (640×480, poll every 0.2 s)
+  and compares the face with the enrolled embeddings. Two consecutive matching frames with a score
+  above the threshold (and a passed liveness check, or a fallback after 8 polls) make the app type the
+  saved login password with `CGEvent` and press Return. It needs **Accessibility** permission. The
+  camera turns off after 20 s; if the screen is still locked, a new scan starts after a 2 s pause. The
+  camera also turns off as soon as the screen unlocks.
+- **Sleep, display sleep and long lock recovery** (app 2.23):
+  - The app listens for system sleep, wake, display sleep, display wake, screen lock and screen unlock.
+  - On sleep or display sleep it stops the camera and the scan. On wake it resets the scan state and
+    waits 1.5 s so the lock screen can settle.
+  - The first scan after wake rebuilds the `AVCaptureSession` from scratch instead of reusing a session
+    that may still report `running` but deliver no frames.
+  - The camera session also listens for interruption, interruption-ended and runtime-error
+    notifications, and rebuilds the session when one fires.
+  - A frame watchdog restarts the camera if no fresh frame arrives; stale frames from before sleep are
+    dropped. A poll watchdog breaks a stuck frame processing call after 3 s.
+  - While a scan is active, the app asks macOS not to throttle it with App Nap. This does not prevent
+    the laptop from sleeping.
+  - After a match, the password is typed up to three times with increasing delays if the lock screen
+    is still locked.
+  - Every event is written to `face-unlock.log` for diagnostics.
+- **sudo (PAM)**: `pam_faceauth.so` asks the app over the Unix socket
+  `/tmp/smcnvidia-faceauth-<uid>.sock` (owned by the user, mode 0600). The app scans for at most 5 s
+  (module timeout 8 s) and answers OK or NO. Any failure returns to the normal password prompt. Only
+  `sudo` and other PAM clients are covered; GUI administrator password prompts do not use PAM.
 
-## Data yang disimpan
+## Stored data
 
-Disimpan di `~/Library/Application Support/SMCNvidiaGPUStatus/`:
+Stored in `~/Library/Application Support/SMCNvidiaGPUStatus/`:
 
-| Berkas | Isi |
+| File | Content |
 |---|---|
-| `faces.dat` | embedding wajah (9 sampel × 512 angka), AES-GCM, kunci 256-bit di file `keys/faces.key` (mode 0600) |
-| `password.dat` | password login, AES-GCM, kunci terpisah `keys/password-key.key` (mode 0600) |
-| `face-unlock.log` | log diagnostik (event kunci, hasil scan, jawaban PAM); dipotong di 200 KB |
+| `faces.dat` | face embeddings (9 samples × 512 floats), AES-GCM encrypted with the 256-bit key in `keys/faces.key` (mode 0600) |
+| `password.dat` | login password, AES-GCM encrypted with the separate key `keys/password-key.key` (mode 0600) |
+| `face-unlock.log` | diagnostic log (lock/wake events, scan results, PAM answers); rotated at 200 KB |
 
-Foto kamera tidak pernah disimpan.
+Camera images are never stored.
 
 ## Setup
 
-1. Panel app → **Face → Enroll face…** → izinkan kamera → ambil 9 pose (otomatis saat pose ditahan, ada tombol Capture now).
-2. Isi password login → **Save password**.
-3. Nyalakan **Unlock the lock screen with my face**, izinkan **Accessibility** untuk app.
-4. Nyalakan **Approve sudo with my face** (server PAM langsung jalan, indikatornya
+1. Open the app panel → **Face → Enroll face…** → allow Camera → capture the 9 poses (automatic when
+   you hold the pose, or use **Capture now**).
+2. Enter the login password → **Save password**.
+3. Enable **Unlock the lock screen with my face** and allow **Accessibility** for the app.
+4. Enable **Approve sudo with my face** (the PAM server starts immediately; the status shows
    "PAM service is listening").
 
-Pasang modul PAM (sekali, butuh admin):
+Install the PAM module once (needs admin):
 
 ```sh
 faceauth/build.sh
@@ -45,47 +62,61 @@ sudo cp faceauth/build/pam_faceauth.so /usr/local/lib/pam/pam_faceauth.so
 printf 'auth       sufficient     /usr/local/lib/pam/pam_faceauth.so\n' | sudo tee /etc/pam.d/sudo_local
 ```
 
-## Tanda tangan app dan izin TCC
+## App signing and TCC permissions
 
-App ditandatangani sertifikat lokal "SMCNvidiaGPUStatus Local Signing" (keychain
-`~/Library/Keychains/facesign.keychain-db`). Requirement-nya berbasis sertifikat, bukan hash binary,
-jadi izin kamera dan Accessibility tetap sah setelah rebuild. Tanpa sertifikat itu `build.sh`
-kembali ke tanda tangan ad-hoc, dan izin harus diberikan ulang tiap build.
+The app is signed with the local certificate "SMCNvidiaGPUStatus Local Signing" (keychain
+`~/Library/Keychains/facesign.keychain-db`). The requirement is certificate-based, not a binary hash,
+so Camera and Accessibility permissions stay valid after a rebuild. Without that certificate
+`build.sh` falls back to an ad-hoc signature and permissions must be granted again after every build.
 
-Di mesin ini prompt TCC kadang tidak muncul (khas hackintosh). Izin kamera/mikrofon bisa diberikan
-dengan tool 1401:
+On this Hackintosh the TCC prompt sometimes does not appear. Camera and microphone permissions can be
+granted with the 1401 tool:
 
 ```sh
 /Applications/1401.app/Contents/Resources/nullmoth-tcc-grant ~/Applications/SMCNvidiaGPUStatus.app
 ```
 
-Catatan: tool itu hanya memperbarui baris yang sudah ada; kalau binary berubah tanpa sertifikat,
-hapus dulu baris lamanya di `~/Library/Application Support/com.apple.TCC/TCC.db`.
-Record Accessibility ada di `/Library/Application Support/com.apple.TCC/TCC.db` (butuh admin).
+Note: that tool only updates an existing row; if the binary changes without the certificate, delete
+the old row first in `~/Library/Application Support/com.apple.TCC/TCC.db`. The Accessibility record is
+in `/Library/Application Support/com.apple.TCC/TCC.db` (needs admin).
 
-## Batasan
+## Limitations
 
-- Liveness memakai pergeseran landmark kepala (yaw/pitch) dengan batas kecil dan fallback setelah 8
-  poll. Ini menolak foto diam, tetapi belum setara deteksi liveness anti-spoofing kuat; untuk sudo
-  ini tetap setara memberi akses root, pertimbangkan sebelum mengaktifkannya.
-- Threshold cosine default 0,42 (model `w600k_mbf`). Bisa diubah di slider panel.
-- Prompt password administrator GUI tidak tercakup.
+- Liveness uses small head-landmark movement (yaw/pitch) with a fallback after 8 polls. It rejects a
+  still photo but is not a strong anti-spoofing system; for `sudo` it is equivalent to granting root
+  access, so consider carefully before enabling it.
+- The default cosine threshold is 0.42 (model `w600k_mbf`). It can be changed in the panel slider.
+- GUI administrator password prompts are not covered.
+- The camera watchdog rebuilds the session when the camera stops sending frames, but a broken camera
+  device itself still needs a reconnect or reboot.
 
-## Uji
+## Testing
 
 ```sh
-# kecepatan & akurasi (CLI)
+# speed and accuracy (CLI)
 cd facecore
 ORT_DYLIB_PATH="$PWD/vendor/onnxruntime/libonnxruntime.1.22.0.dylib" \
   FACECORE_THREADS=8 FACECORE_DET=det_500m.onnx FACECORE_REC=w600k_mbf.onnx \
-  ./target/release/facecore-cli verify models foto1.jpg foto2.jpg
+  ./target/release/facecore-cli verify models photo1.jpg photo2.jpg
 
-# scan kamera tanpa mengetik apa pun (aplikasi terpasang)
+# camera scan without typing anything (installed app)
 "$HOME/Applications/SMCNvidiaGPUStatus.app/Contents/MacOS/SMCNvidiaGPUStatus" --face-scan-test 5 /tmp/scan.log
 
-# self test mesin wajah di dalam app
-"$HOME/Applications/SMCNvidiaGPUStatus.app/Contents/MacOS/SMCNvidiaGPUStatus" --face-test foto.jpg
+# face engine self test inside the app
+"$HOME/Applications/SMCNvidiaGPUStatus.app/Contents/MacOS/SMCNvidiaGPUStatus" --face-test photo.jpg
 
-# layar kunci: kunci (Ctrl+Cmd+Q), lihat kamera, lihat face-unlock.log
-# sudo: sudo -k; sudo true  (lihat kamera)
+# lock screen: lock (Ctrl+Cmd+Q), look at the camera, check face-unlock.log
+# sudo: sudo -k; sudo true  (look at the camera)
+```
+
+Typical log lines for the sleep fix:
+
+```
+wake event: locked=true
+scan start: threshold 0.42 rebuild=true
+camera: rebuild requested (scan start after wake/display)
+camera: rebuilding session (scan start after wake/display)
+camera: configured HD Webcam
+camera: session running=true
+camera: rebuilt running=true
 ```

@@ -571,7 +571,9 @@ final class TCCPromptController {
                                    backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        /* Same sheet as the main panel and widget: the glass itself draws the edge, no window shadow. */
+        panel.hasShadow = false
+        panel.appearance = NSAppearance(named: .darkAqua)
         panel.level = .modalPanel
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
@@ -579,29 +581,25 @@ final class TCCPromptController {
 
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
         let container: NSView
-        if #available(macOS 26.0, *) {
-            // Real Liquid Glass: the card is an NSGlassEffectView and the controls sit in its contentView.
-            let glass = NSGlassEffectView(frame: frame)
-            glass.style = .regular
-            glass.cornerRadius = 20
-            let content = NSView()
-            content.translatesAutoresizingMaskIntoConstraints = false
-            glass.contentView = content
-            NSLayoutConstraint.activate([
-                content.widthAnchor.constraint(equalToConstant: width),
-                content.heightAnchor.constraint(equalToConstant: height),
-            ])
-            content.frame = frame
+        let content = NSView(frame: frame)
+        content.appearance = NSAppearance(named: .darkAqua)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        if let glass = LiquidGlassHost.wrap(content, size: frame.size,
+                                            radius: CGFloat(GlassTuning.shared.radius),
+                                            surface: .panel) {
+            /* Same TunableGlassView as the dashboard panel: clear glass, dark appearance, no tint. */
             panel.contentView = glass
             container = content
         } else {
             let effect = NSVisualEffectView(frame: frame)
             effect.autoresizingMask = [.width, .height]
-            effect.material = .popover
+            effect.material = .hudWindow
             effect.blendingMode = .behindWindow
             effect.state = .active
             effect.wantsLayer = true
-            effect.layer?.cornerRadius = 20
+            effect.appearance = NSAppearance(named: .darkAqua)
+            effect.layer?.cornerRadius = CGFloat(GlassTuning.shared.radius)
+            effect.layer?.cornerCurve = .continuous
             effect.layer?.masksToBounds = true
             panel.contentView = effect
             container = effect

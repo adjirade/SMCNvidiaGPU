@@ -731,8 +731,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NTFSController.shared.restoreAll()
         EnrollWindowController.shared.close()
         /* ONNX Runtime aborts during tear-down (a C++ mutex is destroyed while the dylib unloads) once the
-         * face engine is loaded. Leave before the C++ static destructors run. */
-        if FaceEngineBox.hasLoaded && FaceEngineBox.shared.isReady { fflush(nil); _exit(0) }
+         * face engine is loaded. Leave before the C++ static destructors run. Check hasLoaded, not
+         * isReady: the abort also happens when the engine was asked for but failed to become ready. */
+        if FaceEngineBox.hasLoaded { appExit(0) }
     }
 
     func refresh() {

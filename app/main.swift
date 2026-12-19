@@ -9,31 +9,39 @@ import AppKit
 import ApplicationServices
 import Foundation
 
+/// Every exit path leaves without running C++ static destructors. Once ONNX Runtime is loaded,
+/// normal exit() aborts in its tear-down (a C++ mutex is destroyed while the dylib unloads);
+/// flushing our own output and calling _exit avoids that crash for the app and CLI helpers alike.
+func appExit(_ code: Int32) -> Never {
+    fflush(nil)
+    _exit(code)
+}
+
 // `SMCNvidiaGPUStatus --nvidia-smi …` runs the bundled script in place, which makes
 // `alias nvidia-smi=/Applications/SMCNvidiaGPUStatus.app/Contents/MacOS/SMCNvidiaGPUStatus`
 // unnecessary too — see NvidiaSmiTool.
 if let flag = CommandLine.arguments.firstIndex(of: "--nvidia-smi") {
-    exit(NvidiaSmiTool.run(Array(CommandLine.arguments[(flag + 1)...])))
+    appExit(NvidiaSmiTool.run(Array(CommandLine.arguments[(flag + 1)...])))
 }
 
 if CommandLine.arguments.contains("--install-nvidia-smi") {
-    exit(NvidiaSmiTool.install() ? 0 : 1)
+    appExit(NvidiaSmiTool.install() ? 0 : 1)
 }
 if CommandLine.arguments.contains("--uninstall-nvidia-smi") {
-    exit(NvidiaSmiTool.uninstall() ? 0 : 1)
+    appExit(NvidiaSmiTool.uninstall() ? 0 : 1)
 }
 if CommandLine.arguments.contains("--enable-login-item") {
-    exit(LoginItem.enable() ? 0 : 1)
+    appExit(LoginItem.enable() ? 0 : 1)
 }
 if CommandLine.arguments.contains("--disable-login-item") {
     LoginItem.disable()
-    exit(0)
+    appExit(0)
 }
 
 // Prints the CPU readout the menu would show, so the sysctl parsing can be tested headlessly.
 if CommandLine.arguments.contains("--cpu-dump") {
     print(CPUStatus.read().dump())
-    exit(0)
+    appExit(0)
 }
 
 // Same, but with a debug.hc_telemetry line supplied on the command line, so the format the kext writes
@@ -42,7 +50,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--cpu-parse"), i + 1 < CommandL
     var s = CPUStatus.read()
     CPUStatus.apply(telemetry: CommandLine.arguments[i + 1], to: &s)
     print(s.dump())
-    exit(0)
+    appExit(0)
 }
 
 // Checks the alert rules with fixed dates, so the cooldown can be tested without a hot card or a
@@ -67,7 +75,7 @@ if CommandLine.arguments.contains("--alert-test") {
     ]
     for (name, result) in cases { print("\(result ? "fire " : "quiet")  \(name)") }
     let expected = [true, true, false, false, true, false]
-    exit(cases.map { $0.1 } == expected ? 0 : 1)
+    appExit(cases.map { $0.1 } == expected ? 0 : 1)
 }
 
 // Whole-machine readout and cleaner scan, so both can be checked from a terminal without opening the menu.
@@ -79,7 +87,7 @@ if CommandLine.arguments.contains("--cuda-dump") {
     for device in CUDAInfo.devices {
         print("GPU \(device.index): \(device.name) | sm_\(device.major)\(device.minor) | \(device.sm) SM | \(device.totalMiB) MiB")
     }
-    exit(0)
+    appExit(0)
 }
 
 if CommandLine.arguments.contains("--sys-dump") {
@@ -90,7 +98,7 @@ if CommandLine.arguments.contains("--sys-dump") {
     print("disk: \(ByteFormat.size(s.diskFree)) free of \(ByteFormat.size(s.diskTotal))")
     print("network: \(ByteFormat.rate(s.netDown)) down, \(ByteFormat.rate(s.netUp)) up")
     print("battery: \(s.battery < 0 ? "none" : "\(s.battery) %")\(s.charging ? " (charging)" : "")")
-    exit(0)
+    appExit(0)
 }
 
 if CommandLine.arguments.contains("--clean-scan") {
@@ -105,7 +113,7 @@ if CommandLine.arguments.contains("--clean-scan") {
     print("startup items to review: \(threats.count)")
     for threat in threats.prefix(5) { print("    \(threat.title): \(threat.detail)") }
     print("login items: \(Cleaner.userLoginItems().count)")
-    exit(0)
+    appExit(0)
 }
 
 // Builds the right-click menu without a run loop, so a broken row or a missing symbol fails here instead of
@@ -119,7 +127,7 @@ if CommandLine.arguments.contains("--menu-dump") {
     print("options menu: \(options.items.count) items")
     print("status item width: \(Int(delegate.statusItem.length)) pt")
     for item in options.items { print("  · \(item.title.isEmpty ? (item.view == nil ? "(separator)" : "(custom row)") : item.title)") }
-    exit(0)
+    appExit(0)
 }
 
 // Renders the menu bar item to a PNG so the layout and the colours can be looked at without a menu bar.
@@ -144,7 +152,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--bar-png"), index + 1 < Co
         try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[index + 1]))
         print("bar: \(Int(image.size.width))x\(Int(image.size.height)) → \(CommandLine.arguments[index + 1])")
     }
-    exit(0)
+    appExit(0)
 }
 
 // Renders the tool window with sample rows, so its layout can be checked without opening the menu.
@@ -172,7 +180,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--tools-png"), index + 1 < 
             }
         }
     }
-    exit(0)
+    appExit(0)
 }
 
 // Face self test: --face-test <image>. Loads the models from the bundle, embeds one photo via the
@@ -182,7 +190,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--face-test"), index + 1 < 
     guard let image = NSImage(contentsOfFile: path),
           let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
         print("face-test: cannot read \(path)")
-        exit(1)
+        appExit(1)
     }
     let width = cg.width, height = cg.height
     let bitmap = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
@@ -190,17 +198,17 @@ if let index = CommandLine.arguments.firstIndex(of: "--face-test"), index + 1 < 
                                   bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: bitmap) else {
         print("face-test: no bitmap context")
-        exit(1)
+        appExit(1)
     }
     context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
     guard let base = context.data?.assumingMemoryBound(to: UInt8.self) else {
         print("face-test: no pixels")
-        exit(1)
+        appExit(1)
     }
     let engine = FaceEngineBox.shared
     guard engine.isReady else {
         print("face-test: engine not ready: \(engine.loadError ?? "unknown")")
-        exit(1)
+        appExit(1)
     }
     let started = Date()
     if let result = engine.embed(base: base, width: width, height: height, stride: width * 4) {
@@ -211,7 +219,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--face-test"), index + 1 < 
         _exit(0)
     }
     print("face-test: no face in \(path)")
-    exit(2)
+    appExit(2)
 }
 
 // Headless face scan check: --face-scan-test <seconds> [log path]. Opens the camera, polls the engine
@@ -238,7 +246,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--notch-live-test"), index 
         print("notch-live-test: visible=\(NotchHUDController.shared.isVisible)")
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         NotchHUDController.shared.hideImmediately()
-        exit(0)
+        appExit(0)
     }
     RunLoop.main.run()
 }
@@ -252,7 +260,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--notch-png"), index + 2 < 
     let path = CommandLine.arguments[index + 2]
     Task { @MainActor in
         NotchHUDController.shared.setPreview(state)
-        exit(NotchHUDController.shared.renderPreview(to: path) ? 0 : 1)
+        appExit(NotchHUDController.shared.renderPreview(to: path) ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -267,7 +275,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--dashboard-png"), index + 
     let path = CommandLine.arguments[index + 2]
     let tab = CommandLine.arguments[index + 1]
     Task { @MainActor in
-        exit(renderDashboard(to: path, tab: tab) ? 0 : 1)
+        appExit(renderDashboard(to: path, tab: tab) ? 0 : 1)
     }
     RunLoop.main.run()      /* the task above needs the main run loop to run at all */
 }
@@ -281,7 +289,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--widget-png"), index + 1 <
     /* An optional "dim" argument renders the faded state the card takes while an app window is in front. */
     let dim = index + 2 < CommandLine.arguments.count && CommandLine.arguments[index + 2] == "dim"
     Task { @MainActor in
-        exit(renderDesktopWidget(to: path, dimmed: dim) ? 0 : 1)
+        appExit(renderDesktopWidget(to: path, dimmed: dim) ? 0 : 1)
     }
     RunLoop.main.run()      /* the task above needs the main run loop to run at all */
 }
@@ -297,7 +305,7 @@ if CommandLine.arguments.contains("--ntfs-status") {
         let ntfs = NTFSController.shared
         ntfs.refresh()
         print(ntfs.statusText())
-        exit(ntfs.isInstalled ? 0 : 1)
+        appExit(ntfs.isInstalled ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -311,7 +319,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--ntfs-rw"), index + 1 < Co
         ntfs.refresh()
         guard let volume = ntfs.volumes.first(where: { $0.device == device }) else {
             print("no NTFS volume with device \(device)")
-            exit(2)
+            appExit(2)
         }
         ntfs.enable(volume)
         /* The helper works on a background queue; wait for it, then report the mount. */
@@ -320,11 +328,11 @@ if let index = CommandLine.arguments.firstIndex(of: "--ntfs-rw"), index + 1 < Co
             ntfs.refresh()
             if let v = ntfs.volumes.first(where: { $0.device == device }), v.readWrite {
                 print("read-write: \(v.rwMountPoint)")
-                exit(0)
+                appExit(0)
             }
         }
         print(ntfs.message ?? "mount did not appear")
-        exit(1)
+        appExit(1)
     }
     RunLoop.main.run()
 }
@@ -338,7 +346,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--ntfs-ro"), index + 1 < Co
         ntfs.refresh()
         guard let volume = ntfs.volumes.first(where: { $0.device == device }), volume.readWrite else {
             print("not mounted read-write: \(device)")
-            exit(0)
+            appExit(0)
         }
         let force = CommandLine.arguments.contains("--force")
         ntfs.restore(volume, force: force)
@@ -347,11 +355,11 @@ if let index = CommandLine.arguments.firstIndex(of: "--ntfs-ro"), index + 1 < Co
             ntfs.refresh()
             if let v = ntfs.volumes.first(where: { $0.device == device }), !v.readWrite {
                 print("read-only again: \(v.mountPoint)")
-                exit(0)
+                appExit(0)
             }
         }
         print(ntfs.message ?? "unmount did not finish")
-        exit(1)
+        appExit(1)
     }
     RunLoop.main.run()
 }
@@ -360,7 +368,7 @@ if let index = CommandLine.arguments.firstIndex(of: "--ntfs-ro"), index + 1 < Co
 if CommandLine.arguments.contains("--lighting-scan") {
     print("MysticLight available: \(MysticLight.shared.isAvailable)")
     for line in MysticLight.registryList() { print(line) }
-    exit(0)
+    appExit(0)
 }
 
 // Opens the glass panel once and closes it again, so the window plumbing can be checked without a click.
@@ -372,7 +380,7 @@ if CommandLine.arguments.contains("--panel-test") {
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
         guard let button = delegate.statusItem.button else {
             print("no status button")
-            exit(2)
+            appExit(2)
         }
         /* `--panel-test setup` opens the Setup tab, so the glass card can be looked at without a click. */
         if CommandLine.arguments.contains("setup") { PanelController.shared.initialTab = .settings }
@@ -420,12 +428,12 @@ if CommandLine.arguments.contains("--panel-test") {
                 print("panel held open")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
                     PanelController.shared.close()
-                    exit(0)
+                    appExit(0)
                 }
             } else {
                 PanelController.shared.close()
                 print("panel closed")
-                exit(0)
+                appExit(0)
             }
         }
     }
@@ -453,7 +461,7 @@ if CommandLine.arguments.contains("--widget-test") {
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
         guard let panel = NSApp.windows.first(where: { $0 is DesktopWidgetPanel }) else {
             print("no widget panel")
-            exit(2)
+            appExit(2)
         }
         let iconLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
         let screen = panel.screen?.visibleFrame ?? .zero
@@ -481,11 +489,11 @@ if CommandLine.arguments.contains("--widget-test") {
         if CommandLine.arguments.contains("hold") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
                 controller.close(remember: false)
-                exit(okay ? 0 : 1)
+                appExit(okay ? 0 : 1)
             }
         } else {
             controller.close(remember: false)
-            exit(okay ? 0 : 1)
+            appExit(okay ? 0 : 1)
         }
     }
     app.run()
@@ -510,7 +518,7 @@ if CommandLine.arguments.contains("--scroll-test") {
             print("scroll-test: no event tap (Accessibility not granted to this copy)")
             engine.stop()
             settings.enabled = saved
-            exit(2)
+            appExit(2)
         }
         if let src = CGEventSource(stateID: .privateState) {
             for _ in 0..<3 {
@@ -525,7 +533,7 @@ if CommandLine.arguments.contains("--scroll-test") {
         print("scroll-test: consumed \(engine.consumedScrollEvents) emitted \(engine.emittedScrollEvents)")
         engine.stop()
         settings.enabled = saved
-        exit(engine.consumedScrollEvents > 0 && engine.emittedScrollEvents > 0 ? 0 : 1)
+        appExit(engine.consumedScrollEvents > 0 && engine.emittedScrollEvents > 0 ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -551,7 +559,7 @@ if CommandLine.arguments.contains("--shortcut-test") {
             shortcuts.maps = savedMaps
             engine.stop()
             settings.enabled = savedEnabled
-            exit(2)
+            appExit(2)
         }
         if let src = CGEventSource(stateID: .privateState),
            let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
@@ -565,7 +573,7 @@ if CommandLine.arguments.contains("--shortcut-test") {
         settings.reverseHorizontal = savedReverse
         settings.enabled = savedEnabled
         engine.stop()
-        exit(engine.consumedKeyEvents > 0 && toggled ? 0 : 1)
+        appExit(engine.consumedKeyEvents > 0 && toggled ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -613,7 +621,7 @@ if CommandLine.arguments.contains("--input-test") {
         m.rules = savedRules
         m.defaultID = savedDefault
         m.useDefault = savedUseDefault
-        exit(switched && hit == "com.test.Source" ? 0 : 1)
+        appExit(switched && hit == "com.test.Source" ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -632,7 +640,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--input-hold"), idx + 2 < Com
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         m.select(original)
         print("input-hold: restored \(m.currentSourceID())")
-        exit(0)
+        appExit(0)
     }
     RunLoop.main.run()
 }
@@ -657,7 +665,7 @@ if CommandLine.arguments.contains("--mouse-macro-test") {
             macros.macros = savedMacros
             scroll.enabled = savedEnabled
             engine.stop()
-            exit(2)
+            appExit(2)
         }
         let loc = CGEvent(source: nil)?.location ?? .zero
         let src = CGEventSource(stateID: .privateState)
@@ -686,7 +694,7 @@ if CommandLine.arguments.contains("--mouse-macro-test") {
         macros.macros = savedMacros
         scroll.enabled = savedEnabled
         engine.stop()
-        exit(toggled && notToggled ? 0 : 1)
+        appExit(toggled && notToggled ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -711,7 +719,7 @@ if CommandLine.arguments.contains("--key-macro-test") {
             macros.macros = savedMacros
             scroll.enabled = saved
             engine.stop()
-            exit(2)
+            appExit(2)
         }
         func postKey(_ code: CGKeyCode, _ flags: CGEventFlags) {
             let src = CGEventSource(stateID: .privateState)
@@ -738,7 +746,7 @@ if CommandLine.arguments.contains("--key-macro-test") {
         macros.macros = savedMacros
         scroll.enabled = saved
         engine.stop()
-        exit(recorded && ran ? 0 : 1)
+        appExit(recorded && ran ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -764,7 +772,7 @@ if CommandLine.arguments.contains("--mouse-record-test") {
             macros.macros = savedMacros
             scroll.enabled = savedEnabled
             engine.stop()
-            exit(2)
+            appExit(2)
         }
         macros.startRecording(action: "scroll.toggle")
         try? await Task.sleep(nanoseconds: 300_000_000)
@@ -782,7 +790,7 @@ if CommandLine.arguments.contains("--mouse-record-test") {
         macros.macros = savedMacros
         scroll.enabled = savedEnabled
         engine.stop()
-        exit(ok ? 0 : 1)
+        appExit(ok ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -809,7 +817,7 @@ if CommandLine.arguments.contains("--mouse-trace") {
         macros.macros = savedMacros
         MouseMacroMap.trace = false
         engine.stop()
-        exit(0)
+        appExit(0)
     }
     RunLoop.main.run()
 }
@@ -833,7 +841,7 @@ if CommandLine.arguments.contains("--macro-check") {
         print("macro-check: done")
         MouseMacroMap.trace = false
         engine.stop()
-        exit(0)
+        appExit(0)
     }
     RunLoop.main.run()
 }
@@ -991,7 +999,7 @@ if CommandLine.arguments.contains("--action-test") {
         try? FileManager.default.removeItem(at: teFile)
         restoreScroll()
         print("action-test: \(failures == 0 ? "PASS" : "FAIL") failures=\(failures)")
-        exit(failures == 0 ? 0 : 1)
+        appExit(failures == 0 ? 0 : 1)
     }
     RunLoop.main.run()
 }
@@ -1269,14 +1277,14 @@ if CommandLine.arguments.contains("--input-type-test") {
     app.setActivationPolicy(.accessory)
     Task { @MainActor in
         let code = await ittRun()
-        exit(code)
+        appExit(code)
     }
     RunLoop.main.run()
 }
 
 
 guard InstanceLock.claim() else {
-    exit(0)             // another copy is already in the menu bar
+    appExit(0)             // another copy is already in the menu bar
 }
 
 runApp()
